@@ -2,7 +2,7 @@
 //! (frames from PipeWire), RemoteDesktop input for drive mode, and the
 //! GlobalShortcuts stop shortcut.
 //!
-//! Never run on real Linux by its author: cross-checked from macOS. Needs a
+//! ScreenCast is tested inside the disposable Omarchy lab. Needs a
 //! portal backend (GNOME, KDE, wlroots, Hyprland) and, for frames, the
 //! `pipewire` feature.
 
@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use freefall_client_core::backend::{Capture, Frame, Input};
 use freefall_client_core::plan::PlannedEvent;
-use freefall_client_core::privacy::{CapturePlan, TargetBinding, WindowInfo};
+use freefall_client_core::privacy::{CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
 use freefall_client_core::protocol::{DisplayInfo, Mode};
 use zbus::blocking::Connection;
 use zbus::proxy::CacheProperties;
@@ -95,13 +95,21 @@ impl Portal {
                 let _ = answer.send(responses.next());
             })
             .map_err(|err| format!("portal thread: {err}"))?;
-        self.conn
+        // The signal iterator owns a connection reference. On error, close
+        // this dedicated bus connection to wake the waiter and release the
+        // portal request, even when the picker has not answered.
+        if let Err(err) = self
+            .conn
             .call_method(Some(DESTINATION), OBJECT, Some(iface), method, body)
-            .map_err(e)?;
+        {
+            let _ = self.conn.clone().close();
+            return Err(e(err));
+        }
         let msg = match answered.recv_timeout(RESPONSE_TIMEOUT) {
             Ok(Some(msg)) => msg,
             Ok(None) => return Err("the portal went away".into()),
             Err(_) => {
+                let _ = self.conn.clone().close();
                 return Err(format!(
                     "the portal did not answer {method} within {} s",
                     RESPONSE_TIMEOUT.as_secs()
@@ -152,25 +160,20 @@ impl Portal {
         o.insert("handle_token", Value::from(token.as_str()));
         o.insert("types", Value::from(portal::source_type(private)));
         o.insert("multiple", Value::from(false));
-        o.insert("cursor_mode", Value::from(portal::CURSOR_EMBEDDED));
-        if self.request(SC, "SelectSources", &token, &(&handle, o)).is_err() {
-            // Some backends do not offer an embedded cursor: ask without it.
-            let token = self.token();
-            let mut o = Options::new();
-            o.insert("handle_token", Value::from(token.as_str()));
-            o.insert("types", Value::from(portal::source_type(private)));
-            o.insert("multiple", Value::from(false));
-            self.request(SC, "SelectSources", &token, &(&handle, o))?;
+        // SelectSources is single-use. A cancellation must end this session,
+        // never cause a second picker or mask the actual refusal.
+        let screencast = zbus::blocking::Proxy::new(&self.conn, DESTINATION, OBJECT, SC).map_err(e)?;
+        if let Ok(modes) = screencast.get_property::<u32>("AvailableCursorModes")
+            && modes & portal::CURSOR_EMBEDDED != 0
+        {
+            o.insert("cursor_mode", Value::from(portal::CURSOR_EMBEDDED));
         }
+        self.request(SC, "SelectSources", &token, &(&handle, o))?;
         let token = self.token();
         let mut o = Options::new();
         o.insert("handle_token", Value::from(token.as_str()));
         let results = self.request(if remote { RD } else { SC }, "Start", &token, &(&handle, "", o))?;
-        let streams = results.get("streams").map(|v| parse_streams(v)).unwrap_or_default();
-        let stream = streams.into_iter().next().ok_or("the portal started no stream")?;
-        if private && stream.source_type.is_some_and(|t| t != portal::SOURCE_WINDOW) {
-            return Err("Private mode needs a window, and a whole screen was picked".into());
-        }
+        let stream = parse_stream(results.get("streams").ok_or("the portal started no stream")?, private)?;
         let fd: OwnedFd = self
             .conn
             .call_method(
@@ -193,39 +196,58 @@ impl Portal {
     }
 }
 
-fn parse_streams(v: &Value) -> Vec<Stream> {
+/// Multiple sources were explicitly disabled. Never pick the first of
+/// several or silently downgrade a malformed serial to a reusable node ID.
+fn parse_stream(v: &Value, private: bool) -> Result<Stream, String> {
     let v = if let Value::Value(inner) = v { &**inner } else { v };
-    let Value::Array(items) = v else { return Vec::new() };
-    let mut out = Vec::new();
-    for item in items.iter() {
-        let item = if let Value::Value(inner) = item { &**inner } else { item };
-        let Value::Structure(s) = item else { continue };
-        let (Some(Value::U32(node)), Some(Value::Dict(props))) = (s.fields().first(), s.fields().get(1)) else {
-            continue;
-        };
-        let mut stream = Stream {
-            node: *node,
-            ..Default::default()
-        };
-        for (k, val) in props.iter() {
-            let val = if let Value::Value(inner) = val { &**inner } else { val };
-            let pair = |v: &Value| match v {
-                Value::Structure(p) => match p.fields() {
-                    [Value::I32(a), Value::I32(b)] => Some([*a, *b]),
-                    _ => None,
-                },
-                _ => None,
-            };
-            match (k, val) {
-                (Value::Str(k), v) if k.as_str() == "position" => stream.position = pair(v),
-                (Value::Str(k), v) if k.as_str() == "size" => stream.size = pair(v),
-                (Value::Str(k), Value::U32(t)) if k.as_str() == "source_type" => stream.source_type = Some(*t),
-                _ => {}
-            }
-        }
-        out.push(stream);
+    let Value::Array(items) = v else {
+        return Err("invalid portal streams".into());
+    };
+    if items.len() != 1 {
+        return Err("the portal must start exactly one stream".into());
     }
-    out
+    let Value::Structure(s) = &items.inner()[0] else {
+        return Err("invalid portal stream".into());
+    };
+    let [Value::U32(node), Value::Dict(props)] = s.fields() else {
+        return Err("invalid portal stream fields".into());
+    };
+    let mut stream = Stream {
+        node: *node,
+        ..Default::default()
+    };
+    for (k, v) in props.iter() {
+        let Value::Str(k) = k else {
+            return Err("invalid portal property name".into());
+        };
+        let v = if let Value::Value(inner) = v { &**inner } else { v };
+        match (k.as_str(), v) {
+            ("position" | "size", Value::Structure(pair)) => {
+                let [Value::I32(a), Value::I32(b)] = pair.fields() else {
+                    return Err("invalid portal dimensions".into());
+                };
+                if k.as_str() == "position" {
+                    stream.position = Some([*a, *b]);
+                } else if *a > 0 && *b > 0 {
+                    stream.size = Some([*a, *b]);
+                } else {
+                    return Err("invalid portal size".into());
+                }
+            }
+            ("source_type", Value::U32(t)) => stream.source_type = Some(*t),
+            ("pipewire-serial", Value::U64(serial)) if *serial != 0 && *serial != u64::MAX => {
+                stream.serial = Some(*serial)
+            }
+            ("position" | "size" | "source_type" | "pipewire-serial", _) => {
+                return Err(format!("invalid portal property {k}"));
+            }
+            _ => {}
+        }
+    }
+    if private && stream.source_type != Some(portal::SOURCE_WINDOW) {
+        return Err("Private mode requires a confirmed window stream".into());
+    }
+    Ok(stream)
 }
 
 /// BindShortcuts results: `shortcuts` is `a(sa{sv})`; each id with its
@@ -264,6 +286,22 @@ pub struct PortalSession {
 }
 
 impl PortalSession {
+    /// Consume the portal's restricted remote once, for this session's stream.
+    #[cfg(feature = "pipewire")]
+    pub fn open_frames(&mut self) -> Result<Box<dyn FrameSource>, String> {
+        let fd = self.fd.take().ok_or("no PipeWire remote")?;
+        Ok(Box::new(crate::pw::PipeWireFrames::start_with_serial(
+            fd,
+            self.stream.node,
+            self.stream.serial,
+        )?))
+    }
+
+    #[cfg(not(feature = "pipewire"))]
+    pub fn open_frames(&mut self) -> Result<Box<dyn FrameSource>, String> {
+        Err("this build has no PipeWire support (Wayland capture); rebuild with --features pipewire".into())
+    }
+
     fn notify<B>(&self, method: &str, body: &B) -> Result<(), String>
     where
         B: serde::Serialize + zbus::zvariant::DynamicType,
@@ -307,6 +345,10 @@ pub struct RawFrame {
 
 pub trait FrameSource {
     fn latest(&self) -> Option<RawFrame>;
+
+    fn size(&self) -> Option<[u32; 2]> {
+        self.latest().map(|f| [f.width, f.height])
+    }
 }
 
 /// Capture over a portal stream.
@@ -326,12 +368,8 @@ impl PortalCapture {
         }
     }
 
-    fn frame_size(&self) -> Option<[u32; 2]> {
-        self.frames.latest().map(|f| [f.width, f.height])
-    }
-
-    fn bounds(&self) -> Option<[f64; 4]> {
-        let b = self.session.stream.bounds(self.frame_size())?;
+    fn bounds(&self, size: Option<[u32; 2]>) -> Option<[f64; 4]> {
+        let b = self.session.stream.bounds(size)?;
         // A window stream is its own display: origin at 0,0.
         Some(if self.target.is_some() {
             [0.0, 0.0, b[2], b[3]]
@@ -343,8 +381,9 @@ impl PortalCapture {
 
 impl Capture for PortalCapture {
     fn displays(&self) -> Vec<DisplayInfo> {
-        let Some(b) = self.bounds() else { return Vec::new() };
-        let scale = self.frame_size().map(|f| f[0] as f64 / b[2]).unwrap_or(1.0);
+        let size = self.frames.size();
+        let Some(b) = self.bounds(size) else { return Vec::new() };
+        let scale = size.map(|f| f[0] as f64 / b[2]).unwrap_or(1.0);
         vec![DisplayInfo {
             id: 1,
             width_pt: b[2],
@@ -355,42 +394,43 @@ impl Capture for PortalCapture {
     }
 
     fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
-        (display == 1).then(|| self.bounds()).flatten()
+        (display == 1).then(|| self.bounds(self.frames.size())).flatten()
     }
 
     fn windows(&self) -> Vec<WindowInfo> {
         match self.target {
-            Some(t) => portal::private_window(&self.session.stream, t, self.frame_size()),
-            None => Vec::new(),
+            Some(t) if crate::proc::ProcProbe.start_time(t.pid) == Some(t.start_time) => {
+                portal::private_window(&self.session.stream, t, self.frames.size())
+            }
+            _ => Vec::new(),
         }
     }
 
-    fn grab(&mut self, _display: u32, plan: &CapturePlan) -> Result<Frame, String> {
-        let f = self.frames.latest().ok_or("no frame from the compositor yet")?;
-        let bounds = self.bounds().ok_or("unknown stream size")?;
-        let rgb = pixels::to_rgb(&f.data, f.width, f.height, f.stride, f.format)?;
-        let full = Canvas {
+    fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
+        let f = self.frames.latest().ok_or("no live frame from the compositor")?;
+        let bounds = self.bounds(Some([f.width, f.height])).ok_or("unknown stream size")?;
+        // A portal stream is exactly one complete display or one complete
+        // window. A stale or narrower plan must never expose the whole buffer.
+        if display != 1 || plan.region != bounds {
+            return Err("portal display or geometry changed".into());
+        }
+        let owner = match (plan.keep.as_deref(), self.target) {
+            (None, None) => None,
+            (Some([rect]), Some(t))
+                if *rect == bounds
+                    && self.session.stream.source_type == Some(portal::SOURCE_WINDOW)
+                    && crate::proc::ProcProbe.start_time(t.pid) == Some(t.start_time) =>
+            {
+                Some(t)
+            }
+            _ => return Err("private capture plan does not match the live portal window".into()),
+        };
+        let canvas = Canvas {
             width: f.width,
             height: f.height,
-            rgb,
-        };
-        // The plan's region in buffer pixels (HiDPI buffers are larger than points).
-        let region = [
-            plan.region[0] - bounds[0],
-            plan.region[1] - bounds[1],
-            plan.region[2],
-            plan.region[3],
-        ];
-        let r = pixels::to_canvas(region, [0.0, 0.0, bounds[2], bounds[3]], [f.width, f.height]);
-        let mut canvas = Canvas::black(r[2].max(1) as u32, r[3].max(1) as u32);
-        canvas.paste(&full.rgb, full.width, full.height, -r[0], -r[1], [0, 0, r[2], r[3]]);
-        let owner = match (plan.keep.is_some(), self.target) {
-            (false, _) => None,
-            // The compositor streams only the picked window.
-            (true, Some(t)) if self.session.stream.source_type == Some(portal::SOURCE_WINDOW) => Some(t),
-            (true, _) => return Err("Private mode without a window stream".into()),
-        };
-        let canvas = canvas.fit_width(pixels::MAX_FRAME_WIDTH);
+            rgb: pixels::to_rgb(&f.data, f.width, f.height, f.stride, f.format)?,
+        }
+        .fit_width(pixels::MAX_FRAME_WIDTH);
         Ok(Frame {
             jpeg: canvas.jpeg(pixels::JPEG_QUALITY)?,
             width: canvas.width,
@@ -525,4 +565,51 @@ pub fn start_shortcut_monitor(tx: Sender<monitor::Signal>) -> Result<(), String>
         })
         .map_err(|err| format!("shortcut thread: {err}"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn streams(props: Options<'_>) -> Value<'_> {
+        Value::from(vec![(42_u32, props)])
+    }
+
+    #[test]
+    fn reads_portal_stream_identity_and_logical_geometry() {
+        let mut props = Options::new();
+        props.insert("source_type", Value::from(portal::SOURCE_WINDOW));
+        props.insert("position", Value::from((-320, 20)));
+        props.insert("size", Value::from((320, 240)));
+        props.insert("pipewire-serial", Value::from(1_u64 << 45));
+        let stream = parse_stream(&streams(props), true).unwrap();
+        assert_eq!(stream.node, 42);
+        assert_eq!(stream.serial, Some(1_u64 << 45));
+        assert_eq!(stream.bounds(None), Some([-320.0, 20.0, 320.0, 240.0]));
+        let legacy = streams(Options::from([("source_type", Value::from(portal::SOURCE_WINDOW))]));
+        assert_eq!(parse_stream(&legacy, true).unwrap().serial, None);
+    }
+
+    #[test]
+    fn private_capture_requires_exactly_one_confirmed_window() {
+        let empty = Value::from(Vec::<(u32, Options<'_>)>::new());
+        assert!(parse_stream(&empty, true).is_err());
+        let window = || Options::from([("source_type", Value::from(portal::SOURCE_WINDOW))]);
+        let two = Value::from(vec![(42_u32, window()), (43_u32, window())]);
+        assert!(parse_stream(&two, true).is_err());
+        assert!(parse_stream(&streams(Options::new()), true).is_err());
+        let monitor = streams(Options::from([("source_type", Value::from(portal::SOURCE_MONITOR))]));
+        assert!(parse_stream(&monitor, true).is_err());
+        assert!(parse_stream(&monitor, false).is_ok());
+        for (name, value) in [
+            ("pipewire-serial", Value::from(20_u32)),
+            ("pipewire-serial", Value::from(0_u64)),
+            ("size", Value::from((0, 800))),
+            ("position", Value::from("bad")),
+        ] {
+            let mut bad = window();
+            bad.insert(name, value);
+            assert!(parse_stream(&streams(bad), true).is_err());
+        }
+    }
 }

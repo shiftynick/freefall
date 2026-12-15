@@ -1,27 +1,26 @@
-//! End-to-end dry run inside the disposable Hyprland lab. Use a window-only
-//! capture adapter, the real Rust session and Python brain, and fake input.
-//! This is deliberately outside the shipping client.
+//! End-to-end dry run through the actual Wayland client inside the lab.
+//! Only the picker decision and model are scripted.
 
-#![cfg(target_os = "linux")]
+#![cfg(all(target_os = "linux", feature = "pipewire"))]
 
 mod omarchy;
 
 use std::cell::Cell;
 use std::env;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use freefall_client_core::backend::{Capture, Frame};
-use freefall_client_core::fakes;
 use freefall_client_core::privacy::{CapturePlan, CaptureScope, ProcessProbe, TargetBinding, WindowInfo};
-use freefall_client_core::protocol::{BrainEvent, DisplayInfo};
+use freefall_client_core::protocol::{BrainEvent, DisplayInfo, Mode};
 use freefall_client_core::transport::WsTransport;
 use freefall_client_core::{Client, ClientConfig};
 use freefall_linux::geometry::Geometry;
-use freefall_linux::pixels::{Canvas, JPEG_QUALITY};
+use freefall_linux::pixels;
+use freefall_linux::portal_dbus::Portal;
 use freefall_linux::proc::ProcProbe;
 use serde::Deserialize;
 
@@ -87,20 +86,6 @@ impl Window {
     }
 }
 
-fn check_center(var: &str, window: &Window, x: f64) {
-    let before = geometry(window);
-    let image = pixels(&window.id);
-    let now = geometry(&fixture(var));
-    let size = [image.width, image.height];
-    let (mx, my) = before
-        .to_global(Some(&now), size, size.map(|i| i64::from(i / 2)))
-        .unwrap();
-    assert!(
-        (mx - x).abs() < 1.0 && (my - 225.0).abs() < 1.0,
-        "wrong screen: {mx} {my}"
-    );
-}
-
 fn clients() -> Vec<Window> {
     let out = Command::new("hyprctl").args(["-j", "clients"]).output().unwrap();
     assert!(out.status.success(), "hyprctl failed");
@@ -117,114 +102,106 @@ fn fixture(var: &str) -> Window {
     window
 }
 
-// grim writes P6, dimensions, max value and tightly packed RGB bytes. Read
-// the bytes in memory so we can check what is sent before JPEG compression.
-fn pixels(id: &str) -> Canvas {
-    let output = Command::new("grim")
-        .args(["-T", id, "-t", "ppm", "-"])
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "grim: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let mut parts = output.stdout.splitn(4, |b| *b == b'\n');
-    assert_eq!(parts.next().unwrap(), b"P6");
-    let dims = std::str::from_utf8(parts.next().unwrap()).unwrap();
-    let (w, h) = dims.split_once(' ').unwrap();
-    let (width, height) = (w.parse::<u32>().unwrap(), h.parse::<u32>().unwrap());
-    assert_eq!(parts.next().unwrap(), b"255");
-    let rgb = parts.next().unwrap().to_vec();
-    assert_eq!(rgb.len(), width as usize * height as usize * 3);
-    Canvas { width, height, rgb }
-}
-
 const TARGET: [u8; 3] = [0xdd, 0x32, 0x55];
 const OTHER: [u8; 3] = [0x11, 0x74, 0xe9];
 
-fn check_color(image: &Canvas, expected: [u8; 3], forbidden: [u8; 3]) {
+fn check_color(rgb: &[u8], expected: [u8; 3], forbidden: [u8; 3]) {
+    // Allow for JPEG quantization around the flat background colors.
     let mut matched = 0;
-    for pixel in image.rgb.chunks_exact(3) {
-        assert_ne!(pixel, forbidden, "lookalike pixels in window capture");
-        matched += usize::from(pixel == expected);
+    for pixel in rgb.chunks_exact(3) {
+        let near = |color: [u8; 3]| pixel.iter().zip(color).all(|(a, b)| a.abs_diff(b) < 12);
+        assert!(!near(forbidden), "lookalike pixels in window capture");
+        matched += usize::from(near(expected));
     }
-    assert!(matched > image.rgb.len() / 6, "fixture color missing");
+    assert!(matched > rgb.len() / 6, "fixture color missing");
 }
 
-// Treat this one surface as a display so the core's Private crop padding
-// clamps at the surface edges. Refuse any change in geometry or identity.
-struct PrivateCapture {
+// Inspect the exact JPEG before the client sends it. This wrapper neither
+// selects nor captures a window. Those are the shipping portal backend's jobs.
+struct CheckedCapture {
+    inner: Box<dyn Capture>,
     window: Window,
     target: TargetBinding,
-    scale: f64,
     last_jpeg: Vec<u8>,
     changed: Rc<Cell<u32>>,
 }
 
-impl PrivateCapture {
-    fn bound(&self) -> bool {
-        ProcProbe.start_time(self.target.pid) == Some(self.target.start_time)
-            && self.window.pid == self.target.pid
-            && clients().contains(&self.window)
-    }
-
-    fn bounds(&self) -> [f64; 4] {
-        self.window.bounds()
-    }
-}
-
-impl Capture for PrivateCapture {
+impl Capture for CheckedCapture {
     fn displays(&self) -> Vec<DisplayInfo> {
-        let [x, y, width_pt, height_pt] = self.bounds();
-        vec![DisplayInfo {
-            id: 1,
-            width_pt,
-            height_pt,
-            scale: self.scale,
-            origin: [x, y],
-        }]
+        self.inner.displays()
     }
 
     fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
-        (display == 1).then(|| self.bounds())
+        self.inner.display_bounds(display)
     }
 
     fn windows(&self) -> Vec<WindowInfo> {
-        if !self.bound() {
-            return Vec::new();
-        }
-        vec![WindowInfo {
-            owner: self.target,
-            rect: self.bounds(),
-            on_screen: true,
-        }]
+        self.inner.windows()
     }
 
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
-        let bounds = self.bounds();
-        if display != 1 || plan.region != bounds || plan.keep.as_deref() != Some(&[bounds]) || !self.bound() {
-            return Err("missing or stale fixture selection".into());
+        let frame = self.inner.grab(display, plan)?;
+        assert_eq!(frame.owner, Some(self.target));
+        assert_eq!(fixture("OFALL_TARGET_PID"), self.window);
+        for (actual, logical) in [frame.width, frame.height].into_iter().zip(self.window.size) {
+            assert!((actual as f64 - logical as f64 * 4.0 / 3.0).abs() <= 1.0);
         }
-        let image = pixels(&self.window.id);
-        if !self.bound() {
-            return Err("fixture changed during capture".into());
-        }
-        check_color(&image, TARGET, OTHER);
-        assert!((image.width as f64 - bounds[2] * self.scale).abs() <= 1.0);
-        assert!((image.height as f64 - bounds[3] * self.scale).abs() <= 1.0);
-        let jpeg = image.jpeg(JPEG_QUALITY)?;
-        if !self.last_jpeg.is_empty() && self.last_jpeg != jpeg {
+        // Use the brain's pinned Pillow decoder for this test only.
+        let mut check = Command::new(env::var("FREEFALL_PYTHON").unwrap())
+            .args(["-c", "import sys; from PIL import Image; sys.stdout.buffer.write(Image.open(sys.stdin.buffer).convert('RGB').tobytes())"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        check.stdin.take().unwrap().write_all(&frame.jpeg).unwrap();
+        let decoded = check.wait_with_output().unwrap();
+        assert!(decoded.status.success());
+        assert_eq!(decoded.stdout.len(), frame.width as usize * frame.height as usize * 3);
+        check_color(&decoded.stdout, TARGET, OTHER);
+        if !self.last_jpeg.is_empty() && self.last_jpeg != frame.jpeg {
             self.changed.set(self.changed.get() + 1);
         }
-        self.last_jpeg.clone_from(&jpeg);
-        Ok(Frame {
-            jpeg,
-            width: image.width,
-            height: image.height,
-            owner: Some(self.target),
-        })
+        self.last_jpeg.clone_from(&frame.jpeg);
+        Ok(frame)
     }
+}
+
+#[test]
+#[ignore = "requires the isolated Omarchy lab"]
+fn portal_lifecycle() {
+    omarchy::require_lab();
+    let cancelled = Portal::connect().unwrap().start(true, false).err().unwrap();
+    assert!(cancelled.contains("cancelled"), "{cancelled}");
+    assert_eq!(std::fs::read_to_string("/tmp/picker-calls").unwrap(), "called\n");
+    // Stream the blue lookalike first. The next test must switch to the
+    // pink target without ever receiving pixels from this closed stream.
+    let window = fixture("OFALL_OTHER_PID");
+    let snapshot = geometry(&window);
+    std::fs::write("/tmp/share-window", &window.id).unwrap();
+    let mut session = Portal::connect().unwrap().start(true, false).unwrap();
+    let source = session.open_frames().unwrap();
+    assert!(session.open_frames().is_err());
+    let frame = source.latest().unwrap();
+    let rgb = pixels::to_rgb(&frame.data, frame.width, frame.height, frame.stride, frame.format).unwrap();
+    check_color(&rgb, OTHER, TARGET);
+    let now = geometry(&fixture("OFALL_OTHER_PID"));
+    let size = [frame.width, frame.height];
+    let (x, y) = snapshot
+        .to_global(Some(&now), size, size.map(|i| i64::from(i / 2)))
+        .unwrap();
+    assert!((x - 150.0).abs() < 1.0 && (y - 225.0).abs() < 1.0);
+    eprintln!("Private portal stream {:?}", session.stream);
+    drop(session);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while source.size().is_some() {
+        assert!(Instant::now() < deadline, "stale frame after portal close");
+        sleep(Duration::from_millis(10));
+    }
+    sleep(Duration::from_millis(100));
+    assert!(source.latest().is_none());
+    assert_eq!(fixture("OFALL_OTHER_PID"), window, "fixture closed instead of stream");
+    std::fs::remove_file("/tmp/share-window").unwrap();
+    eprintln!("One picker on cancellation, no cached frame after portal close");
 }
 
 struct Brain(Child);
@@ -275,29 +252,45 @@ fn private_window_dry_run() {
     assert_ne!(window.pid, other.pid);
     assert_ne!(window.id, other.id);
     assert_ne!(window.monitor, other.monitor);
-    check_center("OFALL_OTHER_PID", &other, 150.0);
-    check_center("OFALL_TARGET_PID", &window, 450.0);
     assert_eq!(window.title, other.title);
     assert_eq!(window.size, other.size);
-    check_color(&pixels(&other.id), OTHER, TARGET);
 
     let target = TargetBinding {
         pid: window.pid,
         start_time: ProcProbe.start_time(window.pid).unwrap(),
     };
+    std::fs::write("/tmp/share-window", &window.id).unwrap();
+    let selected = format!("pid:{}", target.pid);
+    let real = freefall_linux::real_backends(Mode::DryRun, Some(&selected)).unwrap();
+    assert_eq!(real.target, Some(target));
+    // No GlobalShortcuts implementation is enabled in this session.
+    assert!(freefall_linux::require_monitor(Mode::Background, real.monitor).is_err());
     let changed = Rc::new(Cell::new(0));
-    let capture = PrivateCapture {
+    let mut backends = real.backends;
+    let [x, y, w, h] = backends.capture.display_bounds(1).unwrap();
+    // Even with a live stream, a mismatched display, stale geometry or a
+    // partial keep mask cannot authorize the full frame.
+    let mut stale = CapturePlan {
+        region: [x, y, w, h],
+        keep: Some(vec![[x, y, w, h]]),
+        windows: Some(1),
+    };
+    assert!(backends.capture.grab(2, &stale).is_err());
+    stale.region[2] -= 1.0;
+    assert!(backends.capture.grab(1, &stale).is_err());
+    stale.region[2] = w;
+    stale.keep = Some(vec![[x, y, w / 2.0, h]]);
+    assert!(backends.capture.grab(1, &stale).is_err());
+    let snapshot = geometry(&window);
+    backends.capture = Box::new(CheckedCapture {
+        inner: backends.capture,
         window,
         target,
-        scale: 4.0 / 3.0,
         last_jpeg: Vec::new(),
         changed: changed.clone(),
-    };
-    let [x, y, w, h] = capture.bounds();
-    let (mut backends, recorder) = fakes::backends(Some(target));
-    backends.capture = Box::new(capture);
-    backends.probe = Box::new(ProcProbe);
+    });
     let mut cfg = ClientConfig::new(freefall_linux::CLIENT_NAME);
+    cfg.mode = Mode::DryRun;
     cfg.scope = CaptureScope::Private {
         display: 1,
         binding: target,
@@ -323,10 +316,13 @@ fn private_window_dry_run() {
         }
     }
     assert!(client.results.iter().all(|r| r.ok), "{:?}", client.results);
-    assert!(recorder.posted.borrow().is_empty() && recorder.acted.borrow().is_empty());
+    assert!(client.results.iter().all(|r| matches!(
+        r.observed.as_ref().and_then(|o| o["via"].as_str()),
+        Some("dry-run" | "noop")
+    )));
 
-    // The scripted demo centers its click for these small frames. The planned
-    // click must land within one logical point of the fixture's global center.
+    // Portal windows have their own origin. Project the planned stream point
+    // into the original compositor snapshot, checking it has not changed.
     let click = client
         .results
         .iter()
@@ -341,8 +337,14 @@ fn private_window_dry_run() {
         .unwrap()
         .to_owned();
     let (px, py) = movement.split_once(' ').unwrap();
-    assert!((px.parse::<f64>().unwrap() - x - w / 2.0).abs() < 1.0);
-    assert!((py.parse::<f64>().unwrap() - y - h / 2.0).abs() < 1.0);
+    let point = [
+        (px.parse::<f64>().unwrap() - x).floor() as i64,
+        (py.parse::<f64>().unwrap() - y).floor() as i64,
+    ];
+    let now = geometry(&fixture("OFALL_TARGET_PID"));
+    let (mx, my) = snapshot.to_global(Some(&now), [w as u32, h as u32], point).unwrap();
+    assert!((mx - 450.0).abs() < 1.0 && (my - 225.0).abs() < 1.0);
+    std::fs::remove_file("/tmp/share-window").unwrap();
 
     std::fs::write("/tmp/close-target", b"").unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -353,7 +355,7 @@ fn private_window_dry_run() {
     assert!(clients().iter().any(|w| w.id == other.id && w.visible));
     assert!(!client.capture_once().unwrap(), "captured after target exit");
     eprintln!(
-        "12 frames, {} changes, dry-run click at {movement}, zero input, capture refused after target exit",
+        "12 portal frames, {} changes, dry-run click at {mx:.1} {my:.1}, capture refused after target exit",
         changed.get()
     );
 }

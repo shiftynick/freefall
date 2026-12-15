@@ -46,6 +46,8 @@ pub fn response(code: u32) -> Result<(), String> {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Stream {
     pub node: u32,
+    /// ScreenCast v6's persistent PipeWire object identity, when provided.
+    pub serial: Option<u64>,
     /// Position in the compositor's logical space (monitor sources).
     pub position: Option<[i32; 2]>,
     pub size: Option<[i32; 2]>,
@@ -96,6 +98,7 @@ mod tests {
         assert_eq!(source_type(true), SOURCE_WINDOW);
         let monitor = Stream {
             node: 40,
+            serial: None,
             position: Some([1920, 0]),
             size: Some([2560, 1440]),
             source_type: Some(SOURCE_MONITOR),
@@ -108,6 +111,7 @@ mod tests {
         );
         let window = Stream {
             node: 41,
+            serial: None,
             position: None,
             size: None,
             source_type: Some(SOURCE_WINDOW),

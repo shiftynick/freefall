@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Private entry point. The public launcher creates a fresh namespace per run.
-set -euo pipefail
+set -Eeuo pipefail
 umask 077
 if [[ ${OFALL_LAB:-} != 1 || ${XDG_RUNTIME_DIR:-} != /run/ofall ||
       -e /run/user || -e /dev/input || -e /dev/snd || -e /dev/dri/card0 ||
@@ -89,6 +89,45 @@ run_probe() {
     "$binary" --ignored --exact "$name" --nocapture
 }
 
+# The actual portal and media graph live on this namespace's private bus.
+# Neither the system portal nor the user's picker is involved. Explicitly
+# start both services before toolkits can separately activate a portal.
+mkdir -p "$HOME/.config/hypr" "$HOME/.config/xdg-desktop-portal"
+cat >"$HOME/.config/hypr/xdph.conf" <<'XDPH'
+screencopy {
+    custom_picker_binary = /lab/portal-picker.py
+    force_shm = 1
+    max_fps = 15
+}
+XDPH
+cat >"$HOME/.config/xdg-desktop-portal/portals.conf" <<'XDP'
+[preferred]
+default=none
+org.freedesktop.impl.portal.ScreenCast=hyprland
+XDP
+wait_for_bus_name() {
+    local pid=$1 name=$2 log=$3
+    for _ in {1..100}; do
+        if gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
+                --method org.freedesktop.DBus.NameHasOwner "$name" | grep -q true; then return; fi
+        kill -0 "$pid" 2>/dev/null || break
+        sleep .05
+    done
+    tail -30 "$log" >&2
+    exit 1
+}
+pipewire >pipewire.log 2>&1 &
+wait_for_socket "$!" "$XDG_RUNTIME_DIR/pipewire-0" pipewire.log
+wireplumber -p video-only >wireplumber.log 2>&1 &
+/usr/lib/xdg-desktop-portal-hyprland >xdph.log 2>&1 &
+wait_for_bus_name "$!" org.freedesktop.impl.portal.desktop.hyprland xdph.log
+/usr/lib/xdg-desktop-portal >xdg.log 2>&1 &
+wait_for_bus_name "$!" org.freedesktop.portal.Desktop xdg.log
+trap 'tail -n 12 pipewire.log wireplumber.log xdph.log xdg.log >&2' ERR
+gdbus call --session --dest org.freedesktop.portal.Desktop --object-path /org/freedesktop/portal/desktop \
+    --method org.freedesktop.DBus.Properties.Get org.freedesktop.portal.ScreenCast version >/dev/null
+echo "Private ScreenCast portal ready"
+
 /usr/lib/at-spi-bus-launcher --launch-immediately >accessibility.log 2>&1 &
 export GTK_A11Y=atspi NO_AT_BRIDGE=0
 export FREEFALL_FIXTURE_STATUS=/tmp/target.json FREEFALL_OTHER_STATUS=/tmp/other.json
@@ -97,13 +136,18 @@ python3 /opt/gtk_fixture.py "$FREEFALL_FIXTURE_STATUS" --name freefall-fixture -
 first=$!
 for _ in {1..100}; do [[ -s $FREEFALL_FIXTURE_STATUS ]] && break; sleep .04; done
 sleep .15
+QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1 QT_QPA_PLATFORM=wayland python3 /lab/qt.py &
+qt=$!
+for _ in {1..100}; do [[ -s /tmp/qt.json ]] && break; sleep .04; done
+sleep .15
 python3 /opt/gtk_fixture.py "$FREEFALL_OTHER_STATUS" --name freefall-other --color '#e02020' &
 second=$!
 for _ in {1..100}; do [[ -s $FREEFALL_OTHER_STATUS ]] && break; sleep .04; done
 sleep .3
 run_probe /opt/omarchy_atspi background_actions_leave_foreground_alone
-kill "$first" "$second"
-wait "$first" "$second" || true
+run_probe /opt/omarchy_qt qt_background_session
+kill "$first" "$second" "$qt"
+wait "$first" "$second" "$qt" || true
 
 export NO_AT_BRIDGE=1
 python3 /lab/fixture.py input &
@@ -132,7 +176,9 @@ python3 /lab/fixture.py other &
 export OFALL_OTHER_PID=$!
 wait_for_focus "$OFALL_OTHER_PID"
 hyprctl eval 'hl.dispatch(hl.dsp.focus({monitor="WAYLAND-2"}))'
-python3 /lab/fixture.py target &
+NO_AT_BRIDGE=0 python3 /lab/fixture.py target &
 export OFALL_TARGET_PID=$!
 wait_for_focus "$OFALL_TARGET_PID"
+printf "%s\n" "$OFALL_TARGET_PID" "$OFALL_OTHER_PID" >/tmp/fixture-pids
+run_probe /opt/omarchy_brain portal_lifecycle
 run_probe /opt/omarchy_brain private_window_dry_run

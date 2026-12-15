@@ -38,8 +38,9 @@ consent flow, so the headless binaries refuse it).
 ## Linux client
 
 For the experimental Hyprland checks, see the [isolated Omarchy lab](linux/omarchy/README.md).
-It exercises two virtual outputs, window capture, takeover and AT-SPI without
-enabling Drive in the desktop client.
+It exercises ScreenCast and PipeWire across two virtual outputs, simulated
+takeover during Drive waits, and GTK and Qt background actions through AT-SPI.
+Headless Drive remains disabled.
 
 ```
 freefall-linux [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME|pid:N]
@@ -71,8 +72,10 @@ What has run where:
   `make check-linux` type-checks and clippy-checks all Linux code except the
   `pipewire` module.
 - Real Linux (Ubuntu 24.04, Xvfb, throwaway machine): `scripts/e2e.sh`
-  passes, and `pw.rs` type-checks against libpipewire. The Wayland portals
-  at runtime have not run; the AppImage script has run there (see the PR).
+  passes, and the AppImage script has run there.
+- Omarchy with isolated Hyprland runs the real ScreenCast portal, a scripted
+  picker, a private PipeWire graph and the Linux client in dry-run mode.
+  RemoteDesktop and GlobalShortcuts still need live validation.
 - Wayland Private mode: the portal does not say which process owns the
   window the user picked, so the binding is the user's pick in the dialog.
 

@@ -221,7 +221,7 @@ mod linux {
                     _ => None,
                 };
                 let mut session = portal_dbus::Portal::connect()?.start(target.is_some(), mode == Mode::Drive)?;
-                let frames = frame_source(session.fd.take().ok_or("no PipeWire remote")?, session.stream.node)?;
+                let frames = session.open_frames()?;
                 let session = std::rc::Rc::new(session);
                 let capture = portal_dbus::PortalCapture::new(session.clone(), frames, target);
                 let input: Box<dyn Input> = if mode == Mode::Drive {
@@ -262,16 +262,6 @@ mod linux {
         fn act(&mut self, _t: TargetBinding, _e: &AxElement, _a: &AxAction) -> Result<&'static str, String> {
             Err("no_target_app".into())
         }
-    }
-
-    #[cfg(feature = "pipewire")]
-    fn frame_source(fd: zbus::zvariant::OwnedFd, node: u32) -> Result<Box<dyn portal_dbus::FrameSource>, String> {
-        Ok(Box::new(pw::PipeWireFrames::start(fd, node)?))
-    }
-
-    #[cfg(not(feature = "pipewire"))]
-    fn frame_source(_fd: zbus::zvariant::OwnedFd, _node: u32) -> Result<Box<dyn portal_dbus::FrameSource>, String> {
-        Err("this build has no PipeWire support (Wayland capture); rebuild with --features pipewire".into())
     }
 }
 

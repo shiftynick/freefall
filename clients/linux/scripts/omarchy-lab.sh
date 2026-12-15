@@ -67,13 +67,13 @@ build=("${low[@]}" "${box[@]}" --ro-bind "$rust" /rust --ro-bind "$PWD/clients" 
        --setenv CARGO_HOME /cargo --setenv CARGO_TARGET_DIR /target --setenv CARGO_BUILD_JOBS 2
        --setenv CARGO_PROFILE_TEST_DEBUG 0 --setenv CARGO_PROFILE_DEV_DEBUG 0
        --setenv PATH /rust/bin:/usr/bin --chdir /src/clients)
-"${build[@]}" cargo test --frozen -p freefall-linux -p freefall-client-core --lib --quiet
-"${build[@]}" cargo test --frozen -p freefall-linux --tests --no-run \
+"${build[@]}" cargo test --frozen --features pipewire -p freefall-linux -p freefall-client-core --lib --test session_fake --quiet
+"${build[@]}" cargo test --frozen --features pipewire -p freefall-linux --tests --no-run \
     --message-format=json-render-diagnostics >"$cache/binaries.json"
 
 # Expose just the selected executables. Never guess from old target files.
 bins=()
-for test in omarchy_atspi omarchy_brain omarchy_takeover; do
+for test in omarchy_atspi omarchy_brain omarchy_qt omarchy_takeover; do
     exe=$(jq -er --arg name "$test" 'select(.target.name==$name and .profile.test and .executable) | .executable' "$cache/binaries.json")
     [[ $exe =~ ^/target/debug/deps/${test}-[a-f0-9]+$ ]] || exit 2
     bins+=(--ro-bind "$cache$exe" "/opt/$test")

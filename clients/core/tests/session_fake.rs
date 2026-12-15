@@ -405,6 +405,46 @@ fn takeover_fires_while_a_batch_runs_and_the_rest_never_runs() {
 }
 
 #[test]
+fn takeover_during_a_wait_releases_holds_and_nacks_the_wait_itself() {
+    let (mut c, mut brain, h) = drive_session();
+    // The click is first seen inside the wait, after the two command polls.
+    c.set_user_monitor(monitor(vec![vec![], vec![], vec![CLICK]]));
+    brain.say(
+        "computer.commands",
+        json!({"cmds": [cmd("c1", "hold shift"), cmd("c2", "wait 5000"), cmd("c3", "press b")]}),
+    );
+    let start = std::time::Instant::now();
+    c.pump(T).unwrap();
+    assert!(start.elapsed() < Duration::from_secs(2), "wait ran to completion");
+    assert_eq!(
+        brain.expect("computer.input.nack"),
+        json!({"scope":"user-input", "cmd_ids":["c2", "c3"], "released":["shift"]})
+    );
+    let results = brain.expect("computer.command.results");
+    assert_eq!(results["results"][0]["ok"], true);
+    for i in [1, 2] {
+        assert_eq!(results["results"][i]["error"], "bad_command: interrupted by the user");
+    }
+    assert!(!c.stopped(), "ordinary takeover only interrupts the current batch");
+    assert!(h.held.borrow().is_empty());
+    let keys: Vec<_> = h.posted.borrow().iter().map(|(_, e)| e.to_string()).collect();
+    assert_eq!(keys, ["key_down shift", "key_up shift"]);
+}
+
+#[test]
+fn drive_wait_obeys_the_mode_gate_and_never_posts_input() {
+    let (mut c, mut brain, h) = drive_session();
+    let start = std::time::Instant::now();
+    let results = command(&mut brain, &mut c, json!([cmd("c1", "wait 25")]));
+    assert!(start.elapsed() >= Duration::from_millis(25));
+    assert_eq!(results[0]["observed"]["via"], "noop");
+    c.cfg.drive_consent = false;
+    let results = command(&mut brain, &mut c, json!([cmd("c2", "wait 25")]));
+    assert_eq!(results[0]["error"], "bad_command: drive needs consent");
+    assert!(h.posted.borrow().is_empty());
+}
+
+#[test]
 fn escape_twice_mid_batch_stops_before_the_next_command_in_any_mode() {
     // Background: takeover is off, Esc twice still stops the batch at once.
     let (mut c, mut brain, h) = session(Mode::Background, true);

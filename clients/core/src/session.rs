@@ -69,8 +69,7 @@ pub struct Client<T: Transport> {
     in_flight: Vec<String>,
     stopped: bool,
     /// The OS user-input monitor (low-level hooks on Windows), polled between
-    /// brain messages and before every command, so takeover and Esc twice
-    /// fire while a batch runs.
+    /// brain messages, before every command and throughout Drive waits.
     monitor: Option<UserMonitor>,
     /// Local-only notes (never sent to the brain or a model).
     pub log: Vec<String>,
@@ -284,9 +283,11 @@ impl<T: Transport> Client<T> {
                 for (i, cmd) in c.cmds.iter().enumerate() {
                     // In flight: this command and the ones after it.
                     self.in_flight = c.cmds[i..].iter().map(|c| c.cmd_id.clone()).collect();
-                    // The user moves first: a takeover or Esc twice since the
-                    // last command NACKs the rest, which then never run.
-                    if self.poll_user()? != Decision::Ignore {
+                    // A takeover before or during the command NACKs the
+                    // current command and the rest, which then never run.
+                    if let Some(result) = self.execute(cmd)? {
+                        results.push(result);
+                    } else {
                         let at = self.now();
                         results.extend(c.cmds[i..].iter().map(|c| CommandResult {
                             cmd_id: c.cmd_id.clone(),
@@ -297,7 +298,6 @@ impl<T: Transport> Client<T> {
                         }));
                         break;
                     }
-                    results.push(self.execute(cmd));
                 }
                 self.in_flight.clear();
                 self.results.extend(results.iter().cloned());
@@ -342,10 +342,29 @@ impl<T: Transport> Client<T> {
         Ok(())
     }
 
-    fn execute(&mut self, c: &WireCommand) -> CommandResult {
-        let outcome = self.run(c);
+    /// None means the monitor already released held input and sent a NACK.
+    /// A failed NACK is a transport error and must abort the batch as well.
+    fn execute(&mut self, c: &WireCommand) -> Result<Option<CommandResult>, String> {
+        if self.poll_user()? != Decision::Ignore {
+            return Ok(None);
+        }
+        let line = self.checked_line(c);
+        if let Ok(Line::Wait { ms }) = line
+            && self.cfg.mode == Mode::Drive
+        {
+            // The agent may still be holding a key or button. Keep the wait
+            // out of the blocking OS backend so takeover can release it.
+            let deadline = Instant::now() + Duration::from_millis(ms);
+            while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+                std::thread::sleep(remaining.min(Duration::from_millis(20)));
+                if self.poll_user()? != Decision::Ignore {
+                    return Ok(None);
+                }
+            }
+        }
+        let outcome = line.and_then(|line| self.run(c, line));
         let at = self.now();
-        match outcome {
+        Ok(Some(match outcome {
             Ok(observed) => CommandResult {
                 cmd_id: c.cmd_id.clone(),
                 ok: true,
@@ -360,19 +379,25 @@ impl<T: Transport> Client<T> {
                 error: Some(error),
                 observed: None,
             },
-        }
+        }))
     }
 
-    fn run(&mut self, c: &WireCommand) -> Result<Value, String> {
+    fn checked_line(&self, c: &WireCommand) -> Result<Line, String> {
         if self.stopped {
             return Err("bad_command: stopped by the user".into());
         }
         let line = lines::parse(&c.line).map_err(|e| format!("bad_command: {e}"))?;
+        if line.posts_input() || (self.cfg.mode == Mode::Drive && matches!(line, Line::Wait { .. })) {
+            safety::check_mode(self.cfg.mode, c.mode, self.cfg.drive_consent, self.binding().is_some())?;
+        }
+        Ok(line)
+    }
+
+    fn run(&mut self, c: &WireCommand, line: Line) -> Result<Value, String> {
         if !line.posts_input() {
             return Ok(json!({ "via": "noop" }));
         }
         let target = self.binding();
-        safety::check_mode(self.cfg.mode, c.mode, self.cfg.drive_consent, target.is_some())?;
         if line.is_element() {
             return self.run_element(c, &line);
         }
@@ -428,7 +453,7 @@ impl<T: Transport> Client<T> {
     }
 
     /// The OS user-input monitor, polled between brain messages and before
-    /// every command.
+    /// every command, and during Drive waits.
     pub fn set_user_monitor(&mut self, monitor: UserMonitor) {
         self.monitor = Some(monitor);
     }

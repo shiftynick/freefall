@@ -1,9 +1,10 @@
-# Freefall on Omarchy · Phase 1
+# Freefall on Omarchy · Phase 2
 
-Run the Linux integration tests on a disposable Wayland desktop while continuing
-to use the machine. The lab has its own input devices, GTK windows, compositor,
-accessibility bus and loopback network. The shipping client still refuses
-headless Drive.
+The Linux client can now stream a private window through the Hyprland
+ScreenCast portal and PipeWire in the disposable lab. It can also interact
+with GTK and Qt widgets in the background through AT-SPI. The lab uses a
+scripted model, a private window picker and simulated user activity. The
+shipping client still refuses headless Drive.
 
 ## Run from the repository root
 
@@ -15,30 +16,62 @@ clients/linux/scripts/omarchy-lab.sh test
 Run `prepare` once and after dependency updates. It downloads Cargo's locked
 dependencies and installs the project's pinned Python wheels in
 `.scratch/omarchy`. The default `test` command works offline. It compiles at
-reduced priority with two Cargo jobs, runs core and Linux unit tests, and starts
-an isolated graphical session. The graphical stage has a 75-second timeout.
-A nonzero exit means a prerequisite or check failed. Interrupting the launcher
+reduced priority with two Cargo jobs, runs unit and session tests, and starts
+a fresh graphical session with a 75-second timeout. Interrupting the launcher
 also ends the session. Build artifacts stay in the ignored scratch directory.
+A nonzero exit means a prerequisite or check failed.
 
-Tested on x86-64 Omarchy 4.6.1 with Hyprland 0.57.2, Aquamarine 0.16,
-Sway 1.12, Wayland 1.26, Intel Mesa, Python 3.14 and Rust 1.99. Prerequisites
-include Bubblewrap with unprivileged user namespaces, uv, a current stable
-Rust toolchain, GCC with C++26, pkg-config, matching Hyprland development
-headers, wayland-scanner, jq, D-Bus, GTK 3 with PyGObject, AT-SPI, wtype and
-grim with `-T`. The launcher picks an Intel render node. To try another Mesa
-device, set `OFALL_RENDER_NODE` to its render node under `/dev/dri`. Other
-drivers and Hyprland releases need separate validation.
+### Tested environment
 
-## What the checks establish
+- x86-64 Omarchy 4.6.1, Hyprland 0.57.2 with matching headers, Aquamarine 0.16,
+  Sway 1.12, Wayland 1.26, Intel Mesa and Bubblewrap with unprivileged user namespaces.
+- PipeWire 1.6.12 with development headers, WirePlumber 0.5.19,
+  xdg-desktop-portal 1.22.1 and xdg-desktop-portal-hyprland 1.5.0.
+- Rust 1.99, Clang, GCC with C++26, pkg-config, wayland-scanner, Python 3.14,
+  uv, PySide6 6.12 with Qt Wayland support, GTK 3 with PyGObject, AT-SPI,
+  jq, wtype, D-Bus and gdbus.
 
-| Check | Evidence | Remaining work |
+The launcher picks an Intel render node. To try another Mesa device, set
+`OFALL_RENDER_NODE` to its render node under `/dev/dri`. Other drivers and
+Hyprland releases need separate validation.
+
+## What the five desktop tests cover
+
+| Test | Verified in the lab | Still unverified |
 | --- | --- | --- |
-| Background | Freefall's AT-SPI backend presses a button and enters text in an unfocused GTK process. The test watches focus events and checks the foreground state, cursor, stale PID rejection and password filtering. | Validate Chromium, Electron, Qt and more complex accessibility trees. |
-| Foreground | A virtual keyboard and pointer type into and click a dedicated GTK fixture. The test confirms receipt and checks for false takeover signals. | Integrate a user-approved input backend and confirm the target before each action. |
-| Takeover | Parent mouse motion, button and keyboard signals, a sandbox-only F12 binding and plugin unload each stop a Freefall batch. The recording backend checks that the pending commands are rejected and both holds are released. | Physical devices, hotplug, held input on real hardware and cancellation within a single long command remain unverified. |
-| Private capture | Two apps on separate outputs have equal size and matching titles. The lab selects by process, start time and Hyprland `stableId`, checks pixel colors before sending JPEGs, and refuses capture after the target exits. | Use a persistent capture stream for production. The test samples with `grim -T` and does not exercise the desktop portal or PipeWire. |
-| Planning | The Rust client sends 12 frames of a changing fixture over a loopback WebSocket to the Python brain with `fake:demo`. Its dry-run click must land within one logical point of the target center. No model input reaches the desktop. | Model accuracy, audio, cost and latency with real providers are unmeasured. |
-| Display mapping | Two 400×600 outputs at 4/3 scale have logical centers at (150, 225) and (450, 225). Unit tests also cover negative offsets, differing scales, rotation metadata and stale targets. | Validate real mixed-DPI displays, GPU changes and monitor hotplug. |
+| GTK background | Freefall enters text and presses a button with AT-SPI. It filters passwords and rejects stale process identities. | Applications with more complex accessibility trees. |
+| Qt background | A scripted session types Unicode and activates Save in Qt Widgets. The renamed button rejects replay. Coordinate clicks are refused. Both background tests check the foreground GTK window, focus events and cursor. | Chromium, Electron and other toolkits. The Qt test uses a synthetic frame and an in-memory peer. |
+| Takeover | A virtual keyboard and pointer reach the test app without triggering takeover. Simulated user input, the lab F12 binding and monitor unload each cancel a batch. A delayed keyboard event interrupts a five-second Drive wait. The recorder verifies release of both holds and rejection of pending commands. | Physical devices, hotplug, hardware release, interruption inside blocking system calls and the real stop shortcut. |
+| Portal lifecycle | Dismissing the picker makes one request. Closing the share clears the cached frame while the app stays alive. A second use of the same PipeWire remote is refused. | The interactive picker, DMA-BUF, non-Hyprland portals and real display hotplug. |
+| Private dry run | Two same-title, same-size GTK windows appear on different virtual outputs. Freefall opens a new share for the second window. The test inspects each of 12 JPEGs for the expected color and rejects pixels from the first window. It checks that the images change, that capture stops on target exit and that stale capture plans fail. | Real providers, voice, model accuracy, production throughput and latency. |
+
+The dry run uses the real Rust Wayland backends and the Python brain over a
+loopback WebSocket with `fake:demo`. The portal reports a window-local origin.
+The test projects the scripted click back into a verified Hyprland geometry
+snapshot. It must land within one logical point of the second window's center
+at (450, 225) on two 400×600 outputs scaled by 4/3. No click is posted.
+
+## Capture and consent boundaries
+
+The lab starts its own video-only WirePlumber session, PipeWire server and
+desktop portals before launching any GUI toolkit. It requests shared-memory
+frames at up to 15 fps. Its temporary XDPH configuration names a test picker
+that can only select a listed fixture by PID, stable ID and compositor address.
+The launcher never writes that configuration to the host. The picker format
+depends on [XDPH 1.5](https://github.com/hyprwm/xdg-desktop-portal-hyprland/blob/v1.5.0/src/shared/ScreencopyShared.cpp).
+
+On a real desktop the user still chooses the window. The portal supplies no
+proof that the window belongs to the process named by `--private`. The client
+requires exactly one confirmed window stream, checks the target process
+lifetime, and prefers the [ScreenCast v6 stream serial](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.ScreenCast.html)
+over a reusable node ID. Older portals can supply a node ID alone. The client
+waits up to ten seconds for readable pixels. A paused or closed stream cannot
+supply the previous frame.
+
+The lab deliberately enables only ScreenCast through the portal. The real
+client refuses acting modes without a working stop monitor. The foreground
+test uses synthetic Wayland devices and the background tests call the
+accessibility backend inside the lab. Neither test authorizes a live session.
 
 ## Isolation and maintenance
 
