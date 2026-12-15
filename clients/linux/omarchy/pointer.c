@@ -43,6 +43,23 @@ int main(int argc, char **argv) {
         }
         return 0;
     }
+    if (!strcmp(argv[1], "drag") && !strcmp(display, "wayland-2")) {
+        // Keep the same virtual device alive across separate commands so
+        // that removing a device cannot be mistaken for releasing a hold.
+        char op;
+        while (read(STDIN_FILENO, &op, 1) == 1) {
+            if (op == 'o' || op == 'm')
+                zwlr_virtual_pointer_v1_motion_absolute(p, nowMs(), op == 'o' ? 400 : 525, 300, 800, 600);
+            else if (op == 'd' || op == 'u')
+                zwlr_virtual_pointer_v1_button(p, nowMs(), BTN_LEFT, op == 'd');
+            else
+                return 2;
+            zwlr_virtual_pointer_v1_frame(p);
+            if (wl_display_roundtrip(d) < 0 || write(STDOUT_FILENO, &op, 1) != 1)
+                return 4;
+        }
+        return 0;
+    }
     if (!strcmp(argv[1], "move") || !strcmp(argv[1], "click")) {
         // Absolute center of the 800x600 physical output, or a user motion.
         int center = !strcmp(argv[1], "click");

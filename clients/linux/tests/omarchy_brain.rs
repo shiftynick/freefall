@@ -158,6 +158,9 @@ impl Capture for CheckedCapture {
         assert!(decoded.status.success());
         assert_eq!(decoded.stdout.len(), frame.width as usize * frame.height as usize * 3);
         check_color(&decoded.stdout, TARGET, OTHER);
+        if self.last_jpeg.is_empty() && env::var("OFALL_VISION").as_deref() == Ok("1") {
+            std::fs::write("/tmp/model-b.jpg", &frame.jpeg).unwrap();
+        }
         if !self.last_jpeg.is_empty() && self.last_jpeg != frame.jpeg {
             self.changed.set(self.changed.get() + 1);
         }
@@ -184,6 +187,14 @@ fn portal_lifecycle() {
     let frame = source.latest().unwrap();
     let rgb = pixels::to_rgb(&frame.data, frame.width, frame.height, frame.stride, frame.format).unwrap();
     check_color(&rgb, OTHER, TARGET);
+    if env::var("OFALL_VISION").as_deref() == Ok("1") {
+        let image = pixels::Canvas {
+            width: frame.width,
+            height: frame.height,
+            rgb,
+        };
+        std::fs::write("/tmp/model-a.jpg", image.jpeg(pixels::JPEG_QUALITY).unwrap()).unwrap();
+    }
     let now = geometry(&fixture("OFALL_OTHER_PID"));
     let size = [frame.width, frame.height];
     let (x, y) = snapshot

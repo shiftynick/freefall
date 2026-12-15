@@ -20,6 +20,7 @@ else
 fi
 rust=$(dirname "$(dirname "$(realpath "$cargo")")")
 export PATH="$rust/bin:$PATH"
+extra=()
 case "${1:-test}" in
     prepare)
         "${low[@]}" "$cargo" fetch --locked --manifest-path clients/Cargo.toml --target x86_64-unknown-linux-gnu
@@ -28,7 +29,11 @@ case "${1:-test}" in
         exit 0
         ;;
     test) ;;
-    *) echo "Usage: $0 [prepare|test]" >&2; exit 2 ;;
+    vision)
+        clients/linux/scripts/omarchy-model.sh verify
+        extra=(--ro-bind "$cache/model" /model --setenv OFALL_VISION 1)
+        ;;
+    *) echo "Usage: $0 [prepare|test|vision]" >&2; exit 2 ;;
 esac
 if [[ ! -x "$cache/brain/bin/python" ]]; then
     echo "Run $0 prepare once to populate .scratch/omarchy" >&2
@@ -72,14 +77,16 @@ build=("${low[@]}" "${box[@]}" --ro-bind "$rust" /rust --ro-bind "$PWD/clients" 
     --message-format=json-render-diagnostics >"$cache/binaries.json"
 
 # Expose just the selected executables. Never guess from old target files.
-bins=()
-for test in omarchy_atspi omarchy_brain omarchy_qt omarchy_takeover; do
+client=$(jq -er 'select(.target.name=="freefall-linux" and .profile.test==false and .executable) | .executable' "$cache/binaries.json")
+[[ $client == /target/debug/freefall-linux ]] || exit 2
+bins=(--ro-bind "$cache$client" /opt/freefall-linux --ro-bind "$PWD/clients/linux/preview" /opt/preview)
+for test in omarchy_atspi omarchy_brain omarchy_qt omarchy_takeover omarchy_web; do
     exe=$(jq -er --arg name "$test" 'select(.target.name==$name and .profile.test and .executable) | .executable' "$cache/binaries.json")
     [[ $exe =~ ^/target/debug/deps/${test}-[a-f0-9]+$ ]] || exit 2
     bins+=(--ro-bind "$cache$exe" "/opt/$test")
 done
 
-exec "${low[@]}" timeout -k 3s 75s "${box[@]}" "${bins[@]}" \
+exec "${low[@]}" timeout -k 3s 105s "${box[@]}" "${bins[@]}" "${extra[@]}" \
     --dev-bind "$gpu" "$gpu" --ro-bind "$device" "$device" --dir /sys/bus/pci \
     --symlink "$render" "/sys/dev/char/$devno" --symlink "$render" "$node" \
     --ro-bind /etc/fonts /etc/fonts \

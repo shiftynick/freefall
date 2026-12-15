@@ -2,10 +2,9 @@
 //! pid behind each connection, and per-object Accessible, Component, Text,
 //! Action and EditableText calls. The walk rules live in `atspi`.
 //!
-//! Never run on real Linux by its author: cross-checked from macOS; the Xvfb
-//! end-to-end test exercises it against at-spi2-core and a GTK app.
+//! Exercised by the Xvfb end-to-end test and the isolated Hyprland lab
+//! with GTK, Qt, Chromium and Electron.
 
-use std::collections::HashMap;
 use std::time::Duration;
 
 use serde::Serialize;
@@ -172,17 +171,9 @@ impl Source for DbusSource {
         if actions.is_empty() {
             return Err("bad_command: the element has no action".into());
         }
-        let names: HashMap<String, i32> = actions
-            .iter()
-            .enumerate()
-            .map(|(i, a)| (a.0.to_lowercase(), i as i32))
-            .collect();
-        // Only a known press-like action: the first action of an unknown
-        // element could do anything (delete, expand, open a menu).
-        let index = preferred
-            .iter()
-            .find_map(|p| names.get(*p).copied())
-            .ok_or("bad_command: the element has no press action (click, press, activate, toggle, jump or open)")?;
+        let index = press_index(actions, preferred, |i| {
+            self.call(&o.bus, &o.path, ACTION, "GetName", &(i,))
+        })?;
         let ok: bool = self.call(&o.bus, &o.path, ACTION, "DoAction", &(index,))?;
         if ok {
             Ok(())
@@ -201,6 +192,12 @@ impl Source for DbusSource {
     }
 
     fn insert_text(&mut self, o: &ObjRef, text: &str) -> Result<(), String> {
+        // Chromium can advertise a readable field without EditableText.
+        // Never substitute focus, a paste or synthetic key events.
+        let interfaces: Vec<String> = self.call(&o.bus, &o.path, ACCESSIBLE, "GetInterfaces", &())?;
+        if !interfaces.iter().any(|name| name == EDITABLE) {
+            return Err("bad_command: this field does not support background text insertion".into());
+        }
         let caret: i32 = self.prop(&o.bus, &o.path, TEXT, "CaretOffset").unwrap_or(-1);
         let position = if caret >= 0 {
             caret
@@ -214,5 +211,61 @@ impl Source for DbusSource {
         } else {
             Err("bad_command: the field refused the text".into())
         }
+    }
+}
+
+/// Chromium and Electron return empty names in GetActions, while the
+/// per-index GetName reports a concrete verb. Respect the same allowlist
+/// on both paths and cap the number of additional bus calls per action.
+fn press_index(
+    mut actions: Vec<(String, String, String)>,
+    preferred: &[&str],
+    mut name: impl FnMut(i32) -> Result<String, String>,
+) -> Result<i32, String> {
+    // Both Chromium implementations in the lab return two unnamed entries.
+    // Avoid extra IPC for toolkits that already supply names.
+    if actions.iter().all(|a| a.0.is_empty()) {
+        for (index, (verb, _, _)) in actions.iter_mut().enumerate().take(2) {
+            *verb = name(index as i32)?;
+        }
+    }
+    preferred
+        .iter()
+        .find_map(|p| actions.iter().position(|a| a.0.eq_ignore_ascii_case(p)))
+        .and_then(|i| i32::try_from(i).ok())
+        .ok_or_else(|| {
+            "bad_command: the element has no press action (click, press, activate, toggle, jump or open)".into()
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::atspi::PRESS_ACTIONS;
+
+    #[test]
+    fn uses_known_verbs_only_even_when_the_action_list_has_no_names() {
+        let empty = || vec![Default::default(); 2];
+        let index = press_index(empty(), &PRESS_ACTIONS, |i| {
+            Ok(if i == 0 { "doDefault" } else { "Press" }.into())
+        });
+        assert_eq!(index, Ok(1));
+        assert!(press_index(empty(), &PRESS_ACTIONS, |_| Ok("delete".into())).is_err());
+        assert!(press_index(empty(), &PRESS_ACTIONS, |_| Ok(String::new())).is_err());
+        assert_eq!(
+            press_index(empty(), &PRESS_ACTIONS, |_| Err("closed".into())),
+            Err("closed".into())
+        );
+    }
+
+    #[test]
+    fn trusts_only_the_verb_in_named_actions_and_preserves_preference() {
+        let named = |verb: &str| (verb.to_string(), "click".to_string(), String::new());
+        let lookup = |_| panic!("unexpected second name lookup");
+        assert!(press_index(vec![named("delete")], &PRESS_ACTIONS, lookup).is_err());
+        assert_eq!(
+            press_index(vec![named("open"), named("click")], &PRESS_ACTIONS, lookup),
+            Ok(1)
+        );
     }
 }

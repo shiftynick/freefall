@@ -37,10 +37,12 @@ consent flow, so the headless binaries refuse it).
 
 ## Linux client
 
-For the experimental Hyprland checks, see the [isolated Omarchy lab](linux/omarchy/README.md).
-It exercises ScreenCast and PipeWire across two virtual outputs, simulated
-takeover during Drive waits, and GTK and Qt background actions through AT-SPI.
-Headless Drive remains disabled.
+The [isolated Omarchy lab](linux/omarchy/README.md) exercises a Qt window
+preview, ScreenCast and PipeWire, interruption of a simulated drag, and
+background actions in GTK, Qt, Chromium and Electron. The browser fixtures
+support button presses but reject background typing. An optional
+[offline vision check](linux/omarchy/model.md) runs a small local model.
+The preview is dry-run only. Headless Drive remains disabled.
 
 ```
 freefall-linux [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME|pid:N]

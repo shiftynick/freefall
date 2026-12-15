@@ -45,7 +45,7 @@ WLR_BACKENDS=headless WLR_RENDERER=gles2 WLR_RENDER_DRM_DEVICE="$OFALL_RENDER_NO
 wait_for_socket "$!" /run/ofall/wayland-1 sway.log
 export WAYLAND_DISPLAY=wayland-1
 ./pointer seat &
-wtype -s 90000 -k F10 &
+wtype -s 120000 -k F10 &
 sleep .15
 
 cat >hyprland.lua <<'LUA'
@@ -149,6 +149,8 @@ run_probe /opt/omarchy_qt qt_background_session
 kill "$first" "$second" "$qt"
 wait "$first" "$second" "$qt" || true
 
+(source /lab/web.sh)
+
 export NO_AT_BRIDGE=1
 python3 /lab/fixture.py input &
 input_pid=$!
@@ -181,4 +183,14 @@ export OFALL_TARGET_PID=$!
 wait_for_focus "$OFALL_TARGET_PID"
 printf "%s\n" "$OFALL_TARGET_PID" "$OFALL_OTHER_PID" >/tmp/fixture-pids
 run_probe /opt/omarchy_brain portal_lifecycle
+# The panel must not switch on desktop accessibility or read an app-wide
+# tree for a single-window share. These calls address only the private bus.
+a11y=(gdbus call --session --dest org.a11y.Bus --object-path /org/a11y/bus)
+"${a11y[@]}" --method org.freedesktop.DBus.Properties.Set org.a11y.Status IsEnabled '<false>' >/dev/null
+QT_QPA_PLATFORM=offscreen python3 /lab/panel_test.py
+"${a11y[@]}" --method org.freedesktop.DBus.Properties.Get org.a11y.Status IsEnabled | grep -F '<false>'
+"${a11y[@]}" --method org.freedesktop.DBus.Properties.Set org.a11y.Status IsEnabled '<true>' >/dev/null
 run_probe /opt/omarchy_brain private_window_dry_run
+if [[ ${OFALL_VISION:-} == 1 ]]; then
+    timeout -k 2s 60s /opt/brain/bin/python /lab/model.py /tmp/model-a.jpg /tmp/model-b.jpg
+fi

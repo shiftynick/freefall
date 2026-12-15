@@ -1,4 +1,4 @@
-//! Shared setup and foreground checks for both lab accessibility fixtures.
+//! Shared setup and foreground checks for lab accessibility fixtures.
 
 use std::io::{ErrorKind, Read};
 use std::os::unix::net::UnixStream;
@@ -89,7 +89,10 @@ impl Fixture {
         let initial = status(path);
         assert_eq!(initial["pressed"], 0);
         assert_eq!(initial["name"], "");
-        let pid = u32::try_from(initial["pid"].as_u64().unwrap()).unwrap();
+        Self::connect_pid(u32::try_from(initial["pid"].as_u64().unwrap()).unwrap())
+    }
+
+    pub fn connect_pid(pid: u32) -> Self {
         let target = TargetBinding {
             pid,
             start_time: ProcProbe.start_time(pid).expect("live background fixture"),

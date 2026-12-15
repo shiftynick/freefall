@@ -12,7 +12,7 @@ use std::sync::mpsc::Sender;
 use std::time::Duration;
 
 use freefall_client_core::backend::{Capture, Frame, Input};
-use freefall_client_core::plan::PlannedEvent;
+use freefall_client_core::plan::{Held, PlannedEvent};
 use freefall_client_core::privacy::{CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
 use freefall_client_core::protocol::{DisplayInfo, Mode};
 use zbus::blocking::Connection;
@@ -442,15 +442,152 @@ impl Capture for PortalCapture {
 
 // ------------------------------------------------------------------ drive-mode input
 
-/// RemoteDesktop portal input for drive mode (the user allowed it in the
-/// compositor's dialog).
+/// The portal accepts one operation per D-Bus call. A single command can
+/// therefore fail halfway through a chord, a drag, or a Unicode character.
 pub struct RemoteInput {
-    session: Rc<PortalSession>,
+    notify: Box<dyn FnMut(Op) -> Result<(), String>>,
+    held: Held,
+    // A partially emitted character needs its exact keysym for cleanup. Its
+    // value must never appear in the held key names, logs, or NACK.
+    typing: Option<u32>,
+    needs_release: bool,
 }
 
 impl RemoteInput {
+    /// The user allowed this RemoteDesktop session in the compositor's dialog.
     pub fn new(session: Rc<PortalSession>) -> Self {
-        RemoteInput { session }
+        Self::with_sink(move |op| {
+            let s = &session;
+            let handle = ObjectPath::from(&s.handle);
+            let origin = s.stream.position.unwrap_or([0, 0]);
+            match op {
+                Op::Motion { x, y } => s.notify(
+                    "NotifyPointerMotionAbsolute",
+                    &(
+                        &handle,
+                        Options::new(),
+                        s.stream.node,
+                        x - origin[0] as f64,
+                        y - origin[1] as f64,
+                    ),
+                ),
+                Op::Button { button, press } => s.notify(
+                    "NotifyPointerButton",
+                    &(&handle, Options::new(), keysyms::evdev_button(button), press as u32),
+                ),
+                Op::Scroll { x_button, count } => {
+                    let axis: u32 = if x_button >= 6 { 1 } else { 0 };
+                    let steps = if x_button == 4 || x_button == 6 {
+                        -(count as i32)
+                    } else {
+                        count as i32
+                    };
+                    s.notify("NotifyPointerAxisDiscrete", &(&handle, Options::new(), axis, steps))
+                }
+                Op::Key { keysym, press } => s.notify(
+                    "NotifyKeyboardKeysym",
+                    &(&handle, Options::new(), keysym as i32, press as u32),
+                ),
+                Op::Sleep { ms } => {
+                    std::thread::sleep(Duration::from_millis(ms));
+                    Ok(())
+                }
+            }
+        })
+    }
+
+    /// Substitute only delivery in the isolated input tests. The same mode
+    /// gate, accounting and recovery still run for every notification.
+    pub fn with_sink(notify: impl FnMut(Op) -> Result<(), String> + 'static) -> Self {
+        Self {
+            notify: Box::new(notify),
+            held: Held::default(),
+            typing: None,
+            needs_release: false,
+        }
+    }
+
+    fn deliver(&mut self, op: Op, event: &PlannedEvent) -> Result<(), String> {
+        // An error (particularly a timeout) does not prove the compositor
+        // missed a press. Arm compensation *before* sending any down, and
+        // forget it only after the corresponding up is acknowledged.
+        match op {
+            Op::Key { keysym, press } => {
+                // "ctrl" and "control", for instance, refer to the same key.
+                let held = self
+                    .held
+                    .keys()
+                    .iter()
+                    .find(|k| keysyms::keysym(k) == Ok(keysym))
+                    .cloned();
+                if press && held.is_none() {
+                    if matches!(event, PlannedEvent::Unicode { .. }) {
+                        self.typing = Some(keysym);
+                    } else {
+                        self.held.apply(event);
+                    }
+                }
+                (self.notify)(op)?;
+                if !press {
+                    if let Some(key) = held {
+                        self.held.apply(&PlannedEvent::KeyUp { key });
+                    }
+                    if self.typing == Some(keysym) {
+                        self.typing = None;
+                    }
+                }
+            }
+            Op::Button { press: true, .. } => {
+                self.held.apply(event);
+                (self.notify)(op)?;
+            }
+            _ => {
+                (self.notify)(op)?;
+                self.held.apply(event);
+            }
+        }
+        Ok(())
+    }
+
+    fn send(&mut self, events: &[PlannedEvent]) -> Result<(), String> {
+        // Validate the entire chord before delivering its first key.
+        let batches = events
+            .iter()
+            .map(|e| input::ops(std::slice::from_ref(e)))
+            .collect::<Result<Vec<_>, _>>()?;
+        for (event, ops) in events.iter().zip(batches) {
+            for op in ops {
+                self.deliver(op, event)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn release(&mut self, back: bool) -> Result<Vec<String>, String> {
+        let names = self.held();
+        let mut failure = None;
+        if let Some(keysym) = self.typing {
+            match (self.notify)(Op::Key { keysym, press: false }) {
+                Ok(()) => self.typing = None,
+                Err(e) => failure = Some(e),
+            }
+        }
+        let events = if back {
+            self.held.let_go_events()
+        } else {
+            self.held.release_events()
+        };
+        for e in events {
+            // One failed release must not strand the remaining holds.
+            if let Err(err) = self.send(&[e]) {
+                failure.get_or_insert(err);
+            }
+        }
+        self.needs_release = self.typing.is_some() || !self.held.is_empty();
+        match failure {
+            Some(err) => Err(err),
+            None => Ok(names),
+        }
     }
 }
 
@@ -468,42 +605,38 @@ impl Input for RemoteInput {
         if mode != Mode::Drive {
             return input::ElementsOnly.post(events, mode, target);
         }
-        let s = &self.session;
-        let handle = ObjectPath::from(&s.handle);
-        let origin = s.stream.position.unwrap_or([0, 0]);
-        for op in input::ops(events)? {
-            match op {
-                Op::Motion { x, y } => s.notify(
-                    "NotifyPointerMotionAbsolute",
-                    &(
-                        &handle,
-                        Options::new(),
-                        s.stream.node,
-                        x - origin[0] as f64,
-                        y - origin[1] as f64,
-                    ),
-                )?,
-                Op::Button { button, press } => s.notify(
-                    "NotifyPointerButton",
-                    &(&handle, Options::new(), keysyms::evdev_button(button), press as u32),
-                )?,
-                Op::Scroll { x_button, count } => {
-                    let axis: u32 = if x_button >= 6 { 1 } else { 0 };
-                    let steps = if x_button == 4 || x_button == 6 {
-                        -(count as i32)
-                    } else {
-                        count as i32
-                    };
-                    s.notify("NotifyPointerAxisDiscrete", &(&handle, Options::new(), axis, steps))?
-                }
-                Op::Key { keysym, press } => s.notify(
-                    "NotifyKeyboardKeysym",
-                    &(&handle, Options::new(), keysym as i32, press as u32),
-                )?,
-                Op::Sleep { ms } => std::thread::sleep(std::time::Duration::from_millis(ms)),
+        if self.needs_release {
+            return Err("portal input still awaiting release".into());
+        }
+        if let Err(err) = self.send(events) {
+            if let Err(cleanup) = self.let_go() {
+                return Err(format!("{err} (release failed: {cleanup})"));
             }
+            return Err(err);
         }
         Ok("hid-events")
+    }
+
+    fn held(&self) -> Vec<String> {
+        let mut names = self.held.names();
+        if self.typing.is_some() {
+            names.push("text".into());
+        }
+        names
+    }
+
+    fn release_all(&mut self) -> Result<Vec<String>, String> {
+        self.release(false)
+    }
+
+    fn let_go(&mut self) -> Result<Vec<String>, String> {
+        self.release(true)
+    }
+}
+
+impl Drop for RemoteInput {
+    fn drop(&mut self) {
+        let _ = self.let_go();
     }
 }
 
@@ -611,5 +744,124 @@ mod tests {
             bad.insert(name, value);
             assert!(parse_stream(&streams(bad), true).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod remote_input_tests {
+    use super::*;
+    use freefall_client_core::lines::Button::Left;
+    use freefall_client_core::plan::PlannedEvent::*;
+    use std::cell::RefCell;
+
+    fn record(failures: &'static [usize]) -> (RemoteInput, Rc<RefCell<Vec<Op>>>) {
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let posted = log.clone();
+        let input = RemoteInput::with_sink(move |op| {
+            let mut v = posted.borrow_mut();
+            v.push(op);
+            if failures.contains(&v.len()) {
+                return Err("delivery uncertain".into());
+            }
+            Ok(())
+        });
+        (input, log)
+    }
+
+    #[test]
+    fn only_drive_posts_and_invalid_chords_are_rejected_before_delivery() {
+        let (mut input, log) = record(&[]);
+        let down = KeyDown { key: "ctrl".into() };
+        for mode in [Mode::DryRun, Mode::Guide, Mode::Background] {
+            assert!(input.post(std::slice::from_ref(&down), mode, None).is_err());
+        }
+        assert!(
+            input
+                .post(&[down.clone(), KeyDown { key: "unknown".into() }], Mode::Drive, None)
+                .is_err()
+        );
+        assert!(log.borrow().is_empty());
+        input.post(&[down], Mode::Drive, None).unwrap();
+        assert_eq!(input.held(), ["ctrl"]);
+        input
+            .post(&[KeyUp { key: "control".into() }], Mode::Drive, None)
+            .unwrap();
+        assert!(input.held().is_empty());
+        assert_eq!(log.borrow().len(), 2);
+    }
+
+    #[test]
+    fn stop_returns_to_the_press_point_and_explicit_release_stays_put() {
+        for stop in [true, false] {
+            let (mut input, log) = record(&[]);
+            let drag = [
+                MouseMove { x: 10.0, y: 11.0 },
+                KeyDown { key: "shift".into() },
+                MouseDown { button: Left },
+                MouseMove { x: 70.0, y: 80.0 },
+            ];
+            input.post(&drag, Mode::Drive, None).unwrap();
+            assert_eq!(input.held(), ["shift", "mouse_left"]);
+            let released = if stop { input.let_go() } else { input.release_all() };
+            assert_eq!(released.unwrap(), ["shift", "mouse_left"]);
+            assert!(input.let_go().unwrap().is_empty());
+            let mut expected = vec![];
+            if stop {
+                expected.push(Op::Motion { x: 10.0, y: 11.0 });
+            }
+            expected.push(Op::Button {
+                button: Left,
+                press: false,
+            });
+            expected.push(Op::Key {
+                keysym: 0xffe1,
+                press: false,
+            });
+            assert_eq!(&log.borrow()[drag.len()..], expected);
+        }
+    }
+
+    #[test]
+    fn uncertain_down_is_released_and_failed_ups_are_retried_individually() {
+        // Second press times out. The first button-up attempt also fails.
+        let (mut input, log) = record(&[2, 3]);
+        let chord = [
+            KeyDown { key: "shift".into() },
+            MouseDown { button: Left },
+            KeyDown { key: "b".into() },
+        ];
+        assert!(
+            input
+                .post(&chord, Mode::Drive, None)
+                .unwrap_err()
+                .contains("release failed")
+        );
+        assert_eq!(input.held(), ["mouse_left"]);
+        assert!(input.post(&chord, Mode::Drive, None).is_err());
+        assert_eq!(input.let_go().unwrap(), ["mouse_left"]);
+        assert!(input.held().is_empty());
+        let shift = |press| Op::Key { keysym: 0xffe1, press };
+        let left = |press| Op::Button { button: Left, press };
+        assert_eq!(
+            *log.borrow(),
+            [shift(true), left(true), left(false), shift(false), left(false)]
+        );
+    }
+
+    #[test]
+    fn incomplete_text_releases_the_same_keysym_without_publishing_it() {
+        let (mut input, log) = record(&[2, 3]);
+        let text = Unicode { text: "λx".into() };
+        assert!(input.post(&[text], Mode::Drive, None).is_err());
+        assert_eq!(input.held(), ["text"]);
+        drop(input);
+        let lambda = |press| Op::Key {
+            keysym: keysyms::char_keysym('λ').unwrap(),
+            press,
+        };
+        assert_eq!(
+            *log.borrow(),
+            [lambda(true), lambda(false), lambda(false), lambda(false)]
+        );
     }
 }

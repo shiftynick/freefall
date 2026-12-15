@@ -1,10 +1,10 @@
-# Freefall on Omarchy · Phase 2
+# Freefall on Omarchy · Phase 3
 
-The Linux client can now stream a private window through the Hyprland
-ScreenCast portal and PipeWire in the disposable lab. It can also interact
-with GTK and Qt widgets in the background through AT-SPI. The lab uses a
-scripted model, a private window picker and simulated user activity. The
-shipping client still refuses headless Drive.
+This branch builds on Freefall 0.2.0. Run the disposable desktop below to
+exercise the window preview, background actions and takeover without
+opening anything on your desktop. The preview is limited to dry runs. The
+acting tests use throwaway applications and virtual devices inside the lab.
+Headless Drive remains disabled.
 
 ## Run from the repository root
 
@@ -17,9 +17,14 @@ Run `prepare` once and after dependency updates. It downloads Cargo's locked
 dependencies and installs the project's pinned Python wheels in
 `.scratch/omarchy`. The default `test` command works offline. It compiles at
 reduced priority with two Cargo jobs, runs unit and session tests, and starts
-a fresh graphical session with a 75-second timeout. Interrupting the launcher
+a fresh graphical session with a 105-second timeout. Interrupting the launcher
 also ends the session. Build artifacts stay in the ignored scratch directory.
 A nonzero exit means a prerequisite or check failed.
+
+The default run uses the Python brain with a scripted model. For a separate
+check with real local inference, follow the [offline vision instructions](model.md).
+The optional `vision` run repeats the desktop tests and asks SmolVLM to
+identify the background colors of two fresh portal captures.
 
 ### Tested environment
 
@@ -30,26 +35,56 @@ A nonzero exit means a prerequisite or check failed.
 - Rust 1.99, Clang, GCC with C++26, pkg-config, wayland-scanner, Python 3.14,
   uv, PySide6 6.12 with Qt Wayland support, GTK 3 with PyGObject, AT-SPI,
   jq, wtype, D-Bus and gdbus.
+- Chromium 159 and Electron 43 (`chromium` and `electron43`), both with
+  Wayland and accessibility enabled. Each opens a local HTML file using
+  an empty temporary profile.
 
 The launcher picks an Intel render node. To try another Mesa device, set
 `OFALL_RENDER_NODE` to its render node under `/dev/dri`. Other drivers and
 Hyprland releases need separate validation.
 
-## What the five desktop tests cover
+## What the desktop tests cover
 
 | Test | Verified in the lab | Still unverified |
 | --- | --- | --- |
 | GTK background | Freefall enters text and presses a button with AT-SPI. It filters passwords and rejects stale process identities. | Applications with more complex accessibility trees. |
-| Qt background | A scripted session types Unicode and activates Save in Qt Widgets. The renamed button rejects replay. Coordinate clicks are refused. Both background tests check the foreground GTK window, focus events and cursor. | Chromium, Electron and other toolkits. The Qt test uses a synthetic frame and an in-memory peer. |
-| Takeover | A virtual keyboard and pointer reach the test app without triggering takeover. Simulated user input, the lab F12 binding and monitor unload each cancel a batch. A delayed keyboard event interrupts a five-second Drive wait. The recorder verifies release of both holds and rejection of pending commands. | Physical devices, hotplug, hardware release, interruption inside blocking system calls and the real stop shortcut. |
+| Qt background | A scripted session types Unicode and activates Save in Qt Widgets. The renamed button rejects replay. Coordinate clicks are refused. | The Qt test uses a synthetic frame and an in-memory peer. |
+| Chromium and Electron | A background press changes the page title exactly once. The accessibility table excludes the password field. Reusing the old button and inserting text are refused. All four background cases check foreground focus and cursor position. | These browser versions lack AT-SPI EditableText on the test field. There is no keyboard or clipboard fallback. Browser profiles with other tabs and extensions remain untested. |
+| Takeover | Simulated user input, the lab F12 binding and monitor unload each cancel a batch. A parent keyboard event interrupts a five-second wait during a drag. GTK observes F8 released and the button released back where the drag began. The remaining command is rejected. | Physical input, hotplug, the real stop shortcut and the RemoteDesktop portal. Virtual devices replace portal delivery while exercising the client's hold tracking and cleanup. |
 | Portal lifecycle | Dismissing the picker makes one request. Closing the share clears the cached frame while the app stays alive. A second use of the same PipeWire remote is refused. | The interactive picker, DMA-BUF, non-Hyprland portals and real display hotplug. |
-| Private dry run | Two same-title, same-size GTK windows appear on different virtual outputs. Freefall opens a new share for the second window. The test inspects each of 12 JPEGs for the expected color and rejects pixels from the first window. It checks that the images change, that capture stops on target exit and that stale capture plans fail. | Real providers, voice, model accuracy, production throughput and latency. |
+| Preview panel | An offscreen Qt panel controls the real client. A TCP listener sees no connection during thumbnail review, cancellation or expiry. The test asks the scripted brain a question and exercises pause, fresh consent, Escape, timeout, loss of the panel connection and close. | A person using the native picker, accessibility of the panel and real model replies in the panel. |
+| Private dry run | Two same-title, same-size GTK windows appear on different virtual outputs. Freefall opens a new share for the second window. The test inspects each of 12 JPEGs for the expected color and rejects pixels from the first window. It checks that the images change, that capture stops on target exit and that stale capture plans fail. | Voice, general model accuracy, production throughput and latency. |
 
 The dry run uses the real Rust Wayland backends and the Python brain over a
 loopback WebSocket with `fake:demo`. The portal reports a window-local origin.
 The test projects the scripted click back into a verified Hyprland geometry
 snapshot. It must land within one logical point of the second window's center
 at (450, 225) on two 400×600 outputs scaled by 4/3. No click is posted.
+
+## Optional preview panel
+
+The lab starts [the panel](../preview/panel.py) offscreen. Running the panel
+directly uses **your current desktop** and is unnecessary for the tests.
+It needs PySide6, this branch's `freefall-linux` built with the `pipewire`
+feature and a separately running Freefall brain.
+For a manual session, specify the app's PID and the local brain's port.
+
+```sh
+python3 clients/linux/preview/panel.py --client /path/to/freefall-linux --pid 1234 --port 8765
+```
+
+1. **Choose window** opens the system picker. The panel checks the process
+   start time and shows a local still of the selected window for up to a
+   minute. Verify it visually. The portal cannot attest to the window's owner.
+2. Check the confirmation box and press **Share window** to connect to the
+   brain on `127.0.0.1`. The client sends window frames about once a second.
+   Anything visible in the window can be shared. The brain's configured
+   provider may receive those images and your questions over the internet.
+   The preview skips the app-wide accessibility tree and cannot click or type.
+3. **Pause** ends the session. Continuing requires a new pick and confirmation.
+   **Stop**, Escape with the panel focused, closing the panel or the five-minute
+   limit also ends the share. The preview requests no global shortcut.
+   Ending a share cannot retract data already sent.
 
 ## Capture and consent boundaries
 

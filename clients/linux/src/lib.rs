@@ -44,6 +44,8 @@ pub mod windows;
 pub mod atspi_dbus;
 #[cfg(target_os = "linux")]
 pub mod portal_dbus;
+#[cfg(target_os = "linux")]
+mod preview;
 #[cfg(all(target_os = "linux", feature = "pipewire"))]
 pub mod pw;
 #[cfg(target_os = "linux")]
@@ -58,7 +60,7 @@ use freefall_client_core::session::UserMonitor;
 
 use crate::monitor::ChannelMonitor;
 
-pub const CLIENT_NAME: &str = "freefall-linux/0.1";
+pub const CLIENT_NAME: &str = concat!("freefall-linux/", env!("CARGO_PKG_VERSION"));
 
 /// Shown before the first frame: what is shared, with whom, and how to stop.
 pub fn disclosure(a: &Args) -> String {
@@ -115,6 +117,10 @@ pub fn user_monitor(mut monitor: ChannelMonitor) -> UserMonitor {
 /// Linux backends (Linux only).
 pub fn main() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(target_os = "linux")]
+    if args.first().is_some_and(|a| a == "--preview-window") {
+        return runner::exit_code(preview::run(&args[1..]));
+    }
     let a = match runner::parse_args(&args) {
         Ok(a) => a,
         Err(e) => {
@@ -252,8 +258,8 @@ mod linux {
         }
     }
 
-    /// Full screen: no target, so no app's tree is ever read.
-    struct NoAccessibility;
+    /// Full screen and single-window preview never read an app's tree.
+    pub(super) struct NoAccessibility;
 
     impl Accessibility for NoAccessibility {
         fn tree(&mut self, _t: TargetBinding, _r: [f64; 4], _f: [u32; 2]) -> Result<Vec<AxNode>, String> {

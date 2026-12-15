@@ -1,17 +1,21 @@
 //! Parent input must stop Freefall. Only the lab GTK fixture receives real
-//! Wayland test events. The actual command batch uses a recording backend.
+//! Wayland events. The delayed takeover also tests the portal hold logic.
 #![cfg(target_os = "linux")]
 
 mod omarchy;
 
 use freefall_client_core::fakes;
+use freefall_client_core::lines::Button;
 use freefall_client_core::protocol::{Mode, encode, ev};
 use freefall_client_core::transport::{Transport, mem_pair};
 use freefall_client_core::{Client, ClientConfig};
 use freefall_linux::monitor::stop_events;
+use freefall_linux::portal_dbus::RemoteInput;
+use freefall_linux::{input::Op, keysyms};
 use serde_json::json;
+use std::io::{Read, Write};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -32,7 +36,7 @@ fn run(display: &str, bin: &str, args: &[&str]) {
 
 // Synchronous stimuli arrive between commands 2 and 3.
 fn check_batch(stimulus: &'static str, display: &'static str, bin: &'static str, args: &'static [&'static str]) {
-    check_takeover(stimulus, "press a", move || {
+    check_takeover(stimulus, None, move || {
         run(display, bin, args);
         let deadline = Instant::now() + WAIT;
         while !observed_stop() {
@@ -42,28 +46,106 @@ fn check_batch(stimulus: &'static str, display: &'static str, bin: &'static str,
     });
 }
 
+fn wait_for(name: &str) {
+    let path = format!("/tmp/held-{name}");
+    let deadline = Instant::now() + WAIT;
+    while !Path::new(&path).exists() {
+        assert!(Instant::now() < deadline, "GTK did not observe {name}");
+        sleep(Duration::from_millis(5));
+    }
+}
+
+// Keep each virtual device alive until its matching up event. Only this
+// closure replaces portal delivery: the session and RemoteInput are real.
+fn virtual_input() -> RemoteInput {
+    fn spawn(bin: &str, args: &[&str]) -> Child {
+        Command::new(bin)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+    let mut pointer = spawn("/tmp/pointer", &["drag"]);
+    let mut key = None;
+    let f8 = keysyms::keysym("f8").unwrap();
+    RemoteInput::with_sink(move |op| {
+        let request = match op {
+            Op::Key { keysym, press: true } if keysym == f8 => {
+                // wtype waits for EOF on "-" between F8 down and F8 up.
+                key = Some(spawn("wtype", &["-P", "F8", "-", "-p", "F8"]));
+                wait_for("down");
+                return Ok(());
+            }
+            Op::Key { keysym, press: false } if keysym == f8 => {
+                let mut keyboard = key.take().expect("F8 was never held");
+                assert!(keyboard.try_wait().unwrap().is_none());
+                assert!(!Path::new("/tmp/held-up").exists(), "F8 released before cancellation");
+                drop(keyboard.stdin.take());
+                assert!(keyboard.wait().unwrap().success());
+                wait_for("up");
+                return Ok(());
+            }
+            Op::Motion { x: 640.5, y: 400.5 } => b'o',
+            Op::Motion { x: 840.5, y: 400.5 } => b'm',
+            Op::Button {
+                button: Button::Left,
+                press,
+            } => {
+                if press {
+                    b'd'
+                } else {
+                    b'u'
+                }
+            }
+            _ => panic!("unexpected operation {op:?}"),
+        };
+        pointer.stdin.as_mut().unwrap().write_all(&[request]).unwrap();
+        let mut reply = [0];
+        pointer.stdout.as_mut().unwrap().read_exact(&mut reply).unwrap();
+        assert_eq!(reply, [request]);
+        match request {
+            b'd' => wait_for("pressed"),
+            b'm' => wait_for("dragged"),
+            b'u' => {
+                wait_for("returned");
+                drop(pointer.stdin.take());
+                assert!(pointer.wait().unwrap().success());
+            }
+            _ => {}
+        }
+        Ok(())
+    })
+}
+
 fn check_during_wait() {
     let (arm, start) = std::sync::mpsc::channel();
     let worker = std::thread::spawn(move || {
         start.recv_timeout(WAIT).unwrap();
         sleep(Duration::from_millis(80));
         assert!(!observed_stop(), "activity before the delayed keyboard stimulus");
+        assert!(Path::new("/tmp/held-dragged").exists());
+        for marker in ["up", "returned", "misplaced"] {
+            assert!(!Path::new(&format!("/tmp/held-{marker}")).exists(), "premature release");
+        }
         let sent = Instant::now();
         run("wayland-1", "wtype", &["-k", "t"]);
         sent
     });
-    check_takeover("mid-wait keyboard", "wait 5000", move || arm.send(()).unwrap());
+    check_takeover("mid-wait keyboard", Some(virtual_input()), move || {
+        arm.send(()).unwrap()
+    });
     let finished = Instant::now();
     let elapsed = finished
         .checked_duration_since(worker.join().unwrap())
         .expect("batch finished before the delayed keyboard stimulus");
-    assert!(elapsed < WAIT, "pending input stayed held for {elapsed:?}");
-    eprintln!("Sandbox parent keyboard through recorded release and batch completion in {elapsed:?}");
+    assert!(elapsed < WAIT, "virtual input stayed held for {elapsed:?}");
+    eprintln!("Sandbox parent keyboard through GTK release and batch completion in {elapsed:?}");
 }
 
 // Convert a content-free activity signal into a full stop using the Linux
 // client's shortcut path. In the delayed case the monitor never blocks.
-fn check_takeover(stimulus: &str, third: &str, trigger: impl FnOnce() + 'static) {
+fn check_takeover(stimulus: &str, input: Option<RemoteInput>, trigger: impl FnOnce() + 'static) {
     for flag in [STOP, ACTIVITY] {
         if Path::new(flag).exists() {
             std::fs::remove_file(flag).unwrap();
@@ -71,10 +153,25 @@ fn check_takeover(stimulus: &str, third: &str, trigger: impl FnOnce() + 'static)
     }
     assert!(!observed_stop());
     let (wire, mut brain) = mem_pair();
-    let (backends, recording) = fakes::backends(None);
+    let (mut backends, recording) = fakes::backends(None);
+    let virtual_holds = input.is_some();
+    let commands: &[&str] = if let Some(input) = input {
+        backends.input = Box::new(input);
+        &[
+            "move 640 400",
+            "hold f8",
+            "hold mouse left",
+            "move 840 400",
+            "wait 5000",
+            "press b",
+        ]
+    } else {
+        &["hold shift", "hold mouse left", "press a", "press b"]
+    };
+    let done = commands.len() - 2;
     let mut cfg = ClientConfig::new(freefall_linux::CLIENT_NAME);
     cfg.mode = Mode::Drive;
-    cfg.drive_consent = true; // the in-memory recorder is the only recipient
+    cfg.drive_consent = true; // lab fixture and recorder only
     let mut client = Client::new(cfg, wire, backends);
     brain
         .send_text(encode(
@@ -91,7 +188,7 @@ fn check_takeover(stimulus: &str, third: &str, trigger: impl FnOnce() + 'static)
     let mut trigger = Some(trigger);
     client.set_user_monitor(Box::new(move || {
         poll += 1;
-        if poll == 3 {
+        if poll == done + 1 {
             trigger.take().unwrap()();
         }
         if observed_stop() {
@@ -100,7 +197,7 @@ fn check_takeover(stimulus: &str, third: &str, trigger: impl FnOnce() + 'static)
             Vec::new()
         }
     }));
-    let cmds: Vec<_> = ["hold shift", "hold mouse left", third, "press b"]
+    let cmds: Vec<_> = commands
         .iter()
         .enumerate()
         .map(|(id, line)| {
@@ -114,10 +211,16 @@ fn check_takeover(stimulus: &str, third: &str, trigger: impl FnOnce() + 'static)
         .unwrap();
     client.pump(WAIT).unwrap();
     assert!(client.stopped());
-    assert_eq!(
-        client.results.iter().map(|r| r.ok).collect::<Vec<_>>(),
-        [true, true, false, false]
-    );
+    assert_eq!(client.results.len(), commands.len());
+    assert!(client.results[..done].iter().all(|r| r.ok), "{:?}", client.results);
+    assert!(client.results[done..].iter().all(|r| !r.ok));
+    if virtual_holds {
+        assert!(Path::new("/tmp/held-returned").exists());
+        assert!(Path::new("/tmp/held-up").exists());
+        assert!(!Path::new("/tmp/held-misplaced").exists());
+        eprintln!("GTK saw F8 and the dragged button release at its original position on takeover");
+        return;
+    }
     assert_eq!(
         recording
             .posted

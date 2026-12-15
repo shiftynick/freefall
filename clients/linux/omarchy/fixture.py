@@ -50,6 +50,34 @@ elif sys.argv[1] == "input":
         if entry.get_text() == "hello":
             Path("/tmp/clicked-after-text").touch()
 
+    # Observe only the synthetic F8 and left-button sequence. Record no
+    # key values or coordinates. The first ordinary click is a separate test.
+    def observe(name):
+        Path(f"/tmp/held-{name}").touch()
+
+    def key_event(_widget, event):
+        if event.keyval == Gdk.KEY_F8:
+            observe("down" if event.type == Gdk.EventType.KEY_PRESS else "up")
+
+    origin = None
+
+    def pointer_event(_widget, event):
+        global origin
+        if event.type == Gdk.EventType.BUTTON_PRESS and Path("/tmp/held-down").exists():
+            origin = event.x_root
+            observe("pressed")
+        elif origin is not None:
+            if event.type == Gdk.EventType.MOTION_NOTIFY and abs(event.x_root - origin) > 20:
+                observe("dragged")
+            elif event.type == Gdk.EventType.BUTTON_RELEASE:
+                observe("returned" if abs(event.x_root - origin) < 2 else "misplaced")
+                origin = None
+
+    window.connect("key-press-event", key_event)
+    window.connect("key-release-event", key_event)
+    button.add_events(Gdk.EventMask.POINTER_MOTION_MASK)
+    for signal in ("button-press-event", "motion-notify-event", "button-release-event"):
+        button.connect(signal, pointer_event)
     button.connect("clicked", clicked)
     box.pack_start(button, True, True, 0)
     box.pack_end(entry, False, False, 0)

@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Web fixture ready</title>
+<style>input, button { display: block; width: 125px; margin: 4px; }</style>
+<input aria-label="Web name" id="name" value="Original">
+<input aria-label="Web password" type="password" value="web-hidden-sentinel">
+<button id="save">Web save</button>
+<script>
+    const field = document.getElementById("name");
+    const save = document.getElementById("save");
+    let presses = 0;
+    save.addEventListener("click", () => {
+        save.textContent = "Web saved";
+        document.title = "Web saved " + ++presses + " " + field.value;
+    });
+</script>
+</html>
