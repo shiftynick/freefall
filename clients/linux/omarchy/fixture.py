@@ -88,6 +88,8 @@ window.show_all()
 
 def check_close():
     if Path("/tmp/close-target").exists():
+        window.destroy()
+        Gdk.Display.get_default().sync()
         Gtk.main_quit()
         return False
     return True

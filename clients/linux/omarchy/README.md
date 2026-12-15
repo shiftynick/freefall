@@ -1,12 +1,56 @@
-# Freefall on Omarchy · Phase 4
+# Freefall on Omarchy · Phase 5
 
-This branch builds on Freefall 0.2.0. Run the disposable desktop below to
-exercise the window preview, background actions and takeover without
-opening anything on your desktop. The preview is limited to dry runs. The
-acting tests use throwaway applications and virtual devices inside the lab.
-Headless Drive remains disabled.
+This branch adds a [Qt task window](../preview/workbench.py) to Freefall
+0.2.0. Try a support workflow with a local model, a disposable GTK inbox
+and a Qt drafts app. The worker has no access to your desktop. Headless
+Drive remains disabled.
 
-## Run from the repository root
+## Try the task window
+
+From the repository root, prepare the dependencies and the
+[local model](model.md#ticket-routing) once. Skip this step if you already
+ran the Phase 4 ticket demo.
+
+```sh
+clients/linux/scripts/omarchy-lab.sh prepare
+clients/linux/scripts/omarchy-model.sh prepare-tasks
+```
+
+For a fully offscreen test, run `clients/linux/scripts/omarchy-lab.sh app-test`.
+To open **one visible control window** yourself, run
+
+```sh
+clients/linux/scripts/omarchy-lab.sh app
+```
+
+Choose an example to fill in the task and select the apps. You can edit
+both before pressing **Plan task**. Only then does the launcher build the
+worker and start a fresh headless desktop. Allow time for the first build.
+
+| Example | Apps needed | Result |
+| --- | --- | --- |
+| Classify the current ticket | Support inbox | Read the message and suggest Billing or Shipping. |
+| Draft the next 2 tickets | Support inbox and Local drafts | Review one to four tickets in order. |
+| Draft ticket 4821 in Billing | Local drafts | Use the four digits and department from the instruction. |
+
+Check the suggested department and change it if needed. **Approve draft**
+authorizes just that draft. For a batch, Freefall verifies the saved row
+before advancing the demo inbox and asking again. **Decline**, **Stop**,
+Escape while the window is focused, or closing the window ends the task.
+Each review allows up to 60 seconds within a 220-second worker deadline.
+The temporary desktop and drafts disappear at the end. The summary remains
+in the control window. No customer receives a message.
+
+The [planner](planner.py) recognizes a small set of English ticket
+instructions. An independent parser checks the whole request, app selection,
+IDs and counts. Only required apps get private sessions. Each approval is
+single-use. The [worker](workspace.py) waits for fresh frames and checks
+the controls again before acting. The [Rust client](../tests/omarchy/workspace.rs)
+rechecks process and window identities and limits actions to the specific
+fields and buttons. These restrictions apply to the sandbox demo. It cannot
+select your existing applications.
+
+## Run the desktop regression tests
 
 ```sh
 clients/linux/scripts/omarchy-lab.sh prepare
@@ -53,6 +97,7 @@ Hyprland releases need separate validation.
 | Chromium and Electron | Both browsers receive Unicode text through a private pipe and a Save press over AT-SPI. The page confirms trusted input events and the saved value. Password and stale edits are rejected. The lab clipboard, cursor and foreground app stay unchanged. | These builds lack AT-SPI EditableText on the fixture field. The pipe is limited to lab-owned browsers. |
 | Takeover | A parent keyboard event interrupts both a five-second wait and an individual drag command. GTK observes F8 released and the button released where the drag began. The client rejects the interrupted and queued commands. The lab F12 binding and monitor unload also stop the client. | Physical input, hotplug, the real stop shortcut and RemoteDesktop delivery. The lab uses virtual devices. In-flight D-Bus calls must return before the next interruption check. |
 | Ticket routing (optional) | Two private clients share separate live windows with the Python brain. A local model chooses a department from each message. An independent check compares every saved ID and department with the source cases, counts all 11 actions, and checks foreground focus and pointer position. | The workflow is predefined and saves local drafts. Real customer data, arbitrary applications and unsupervised work remain outside this test. |
+| Task window (`app-test`) | Qt drives the worker offscreen. The test checks app scope, read-only classification, decline, an accelerated countdown, Escape, stale approval, closing the window, correcting a department and two separate saves. | The test reuses a single disposable desktop for the cases. Live desktop input and real applications are outside the test. |
 | Portal lifecycle | Dismissing the picker makes one request. Closing the share clears the cached frame while the app stays alive. A second use of the same PipeWire remote is refused. | The interactive picker, DMA-BUF, non-Hyprland portals and real display hotplug. |
 | Preview panel | An offscreen Qt panel controls the real client. A TCP listener sees no connection during thumbnail review, cancellation or expiry. The test asks the scripted brain a question and exercises pause, fresh consent, Escape, timeout, loss of the panel connection and close. | A person using the native picker, accessibility of the panel and real model replies in the panel. |
 | Private dry run | Two same-title, same-size GTK windows appear on different virtual outputs. Freefall opens a new share for the second window. The test inspects each of 12 JPEGs for the expected color and rejects pixels from the first window. It checks that the images change, that capture stops on target exit and that stale capture plans fail. | Voice, general model accuracy, production throughput and latency. |
@@ -111,6 +156,12 @@ that can only select a listed fixture by PID, stable ID, class, title and
 compositor address.
 The launcher never writes that configuration to the host. The picker format
 depends on [XDPH 1.5](https://github.com/hyprwm/xdg-desktop-portal-hyprland/blob/v1.5.0/src/shared/ScreencopyShared.cpp).
+
+The dry-run fixture destroys its GTK window and synchronizes with the
+compositor before exiting. Abruptly exiting with a shared window open
+sometimes crashed the sandbox's Hyprland portal on this setup. The launcher
+now checks both private portal processes at shutdown. An unexpected exit
+fails the run. Abrupt target loss still needs testing before live use.
 
 On a real desktop the user still chooses the window. The portal supplies no
 proof that the window belongs to the process named by `--private`. The client

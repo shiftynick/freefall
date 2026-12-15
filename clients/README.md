@@ -43,7 +43,10 @@ GTK, Qt, Chromium and Electron. The lab can insert Unicode into fresh test
 browsers through a private pipe. The regular client still requires AT-SPI
 EditableText. Optional [offline model checks](linux/omarchy/model.md) cover
 window images and routing support tickets between two disposable apps.
-The preview is dry-run only. Headless Drive remains disabled.
+The [Qt task window](linux/omarchy/README.md#try-the-task-window) lets you
+choose those demo apps, review each suggestion and approve or decline each
+draft. The separate window preview is dry-run only. Headless Drive remains
+disabled.
 
 ```
 freefall-linux [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME|pid:N]

@@ -1,0 +1,32 @@
+QWidget { color: #f3f3f4; font-size: 14px; }
+QWidget#window { background: #16171b; }
+QLabel { background: transparent; }
+QLabel#badge { background: #202d29; color: #97e5bd; border: 1px solid #30483d; border-radius: 12px; padding: 4px 11px; font-size: 12px; font-weight: 600; }
+QLabel#title { font-size: 26px; font-weight: 650; letter-spacing: -0.6px; }
+QLabel#hint, QLabel#foot { color: #acb0bd; }
+QLabel#foot { font-size: 13px; }
+QLabel#caption { color: #d3d5dd; font-size: 13px; font-weight: 600; }
+QLabel#accent { color: #ff9a74; font-size: 13px; font-weight: 600; }
+QLabel#ticket { color: #fafafa; font-size: 18px; font-weight: 600; }
+QLabel#quote { color: #e3e3e9; font-size: 16px; }
+QFrame#sheet { background: #212329; border: 1px solid #33363e; border-radius: 12px; }
+QFrame#rule { background: #303239; max-height: 1px; min-height: 1px; }
+QPushButton { background: #262930; border-radius: 8px; padding: 0 17px; border: 1px solid #42444b; min-height: 42px; font-weight: 600; }
+QPushButton:hover { background: #33353d; border-color: #595c68; }
+QPushButton:pressed { background: #191a1f; }
+QPushButton#choice { min-height: 46px; color: #bec1cd; }
+QPushButton#choice:checked { color: #ffd5c5; border-color: #da7b54; background: #392722; }
+QPushButton#choice:hover:checked { background: #49312a; }
+QPushButton#primary { background: #ff9368; color: #2c150c; border-color: #ff9368; }
+QPushButton#primary:hover { background: #ffab87; }
+QPushButton#primary:pressed { background: #ef8056; }
+QPushButton#primary:disabled { color: #858791; background: #2c2e35; border-color: #2c2e35; }
+QPushButton#example { background: transparent; color: #d2d4dd; border: 1px solid transparent; min-height: 34px; padding: 0 6px; text-align: left; font-weight: 400; }
+QPushButton#example:hover { background: #272930; color: #ffffff; }
+QPushButton#stop { color: #ffb4ad; background: #302225; border-color: #63413f; }
+QPushButton#stop:hover { background: #47292a; }
+QPushButton:focus, QPushButton#example:focus, QPushButton#choice:focus, QPushButton#primary:focus, QPushButton#stop:focus { border: 2px solid #fad7c4; }
+QLineEdit { background: #0f1014; border: 1px solid #50535f; border-radius: 8px; min-height: 48px; padding: 0 12px; font-size: 15px; selection-background-color: #99583c; }
+QLineEdit:focus { border-color: #ff9368; }
+QProgressBar { background: #343640; border-radius: 3px; min-height: 6px; max-height: 6px; }
+QProgressBar::chunk { background: #ff966f; border-radius: 3px; }

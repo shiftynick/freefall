@@ -45,7 +45,7 @@ WLR_BACKENDS=headless WLR_RENDERER=gles2 WLR_RENDER_DRM_DEVICE="$OFALL_RENDER_NO
 wait_for_socket "$!" /run/ofall/wayland-1 sway.log
 export WAYLAND_DISPLAY=wayland-1
 ./pointer seat &
-wtype -s 120000 -k F10 &
+wtype -s 300000 -k F10 &
 sleep .15
 
 cat >hyprland.lua <<'LUA'
@@ -120,10 +120,23 @@ pipewire >pipewire.log 2>&1 &
 wait_for_socket "$!" "$XDG_RUNTIME_DIR/pipewire-0" pipewire.log
 wireplumber -p video-only >wireplumber.log 2>&1 &
 /usr/lib/xdg-desktop-portal-hyprland >xdph.log 2>&1 &
-wait_for_bus_name "$!" org.freedesktop.impl.portal.desktop.hyprland xdph.log
+xdph_pid=$!
+wait_for_bus_name "$xdph_pid" org.freedesktop.impl.portal.desktop.hyprland xdph.log
 /usr/lib/xdg-desktop-portal >xdg.log 2>&1 &
-wait_for_bus_name "$!" org.freedesktop.portal.Desktop xdg.log
+portal_pid=$!
+wait_for_bus_name "$portal_pid" org.freedesktop.portal.Desktop xdg.log
 trap 'tail -n 12 pipewire.log wireplumber.log xdph.log xdg.log >&2' ERR
+stop_portals() {
+    # Capture is over. Reap both private services while the compositor and
+    # PipeWire are still up. A daemon that exited early must fail the test.
+    local pid rc
+    for pid in "$portal_pid" "$xdph_pid"; do
+        kill -TERM "$pid"
+        rc=0
+        wait "$pid" || rc=$?
+        [[ $rc == 0 || $rc == 143 ]]
+    done
+}
 gdbus call --session --dest org.freedesktop.portal.Desktop --object-path /org/freedesktop/portal/desktop \
     --method org.freedesktop.DBus.Properties.Get org.freedesktop.portal.ScreenCast version >/dev/null
 echo "Private ScreenCast portal ready"
@@ -145,7 +158,14 @@ if [[ ${OFALL_TASKS:-} == 1 ]]; then
     python3 /opt/gtk_fixture.py "$FREEFALL_OTHER_STATUS" --name freefall-other &
     for _ in {1..100}; do [[ -s $FREEFALL_OTHER_STATUS ]] && break; sleep .04; done
     hyprctl plugin load /tmp/activity.so
-    timeout -k 2s 80s /opt/brain/bin/python /lab/tasks.py
+    if [[ ${OFALL_APP_TEST:-} == 1 ]]; then
+        QT_QPA_PLATFORM=offscreen python3 /lab/workbench_test.py
+    elif [[ ${OFALL_WORKSPACE:-} == 1 ]]; then
+        /opt/brain/bin/python /lab/workspace.py
+    else
+        timeout -k 2s 80s /opt/brain/bin/python /lab/tasks.py
+    fi
+    stop_portals
     exit 0
 fi
 python3 /opt/gtk_fixture.py "$FREEFALL_FIXTURE_STATUS" --name freefall-fixture --color '#2050c0' &
@@ -207,6 +227,7 @@ QT_QPA_PLATFORM=offscreen python3 /lab/panel_test.py
 "${a11y[@]}" --method org.freedesktop.DBus.Properties.Get org.a11y.Status IsEnabled | grep -F '<false>'
 "${a11y[@]}" --method org.freedesktop.DBus.Properties.Set org.a11y.Status IsEnabled '<true>' >/dev/null
 run_probe /opt/omarchy_brain private_window_dry_run
+stop_portals
 if [[ ${OFALL_VISION:-} == 1 ]]; then
     timeout -k 2s 60s /opt/brain/bin/python /lab/model.py /tmp/model-a.jpg /tmp/model-b.jpg
 fi

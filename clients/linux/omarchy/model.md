@@ -18,6 +18,8 @@ the vision check. [SHA-256 checks](tasks.sha256) run before the model starts.
 | Offline command | Purpose |
 | --- | --- |
 | `clients/linux/scripts/omarchy-model.sh verify-tasks` | Verify both cached files. |
+| `clients/linux/scripts/omarchy-model.sh planner-test` | Test eight supported requests and refusals for invalid instructions, app selection and model responses. |
+| `clients/linux/scripts/omarchy-lab.sh app-test` | Exercise the [task window](README.md#try-the-task-window) offscreen with the model and real Linux client. |
 | `clients/linux/scripts/omarchy-lab.sh tasks` | Run the cross-app workflow on a fresh desktop. |
 | `clients/linux/scripts/omarchy-model.sh score-tasks` | Measure the classifier on 20 synthetic messages without a display. It prints the misses and score. |
 
@@ -42,6 +44,12 @@ broader development sample, which includes those four, the model classified
 to Billing. The check measures a two-choice classifier. It cannot identify
 other categories or reliably handle ambiguous requests. Nothing is sent to a
 customer or a real queue.
+
+The interactive [planner](planner.py) uses the same local model to pick one
+of three operations. A separate parser must agree with that choice and
+extract the count or ID directly from the request. The planner test includes
+examples similar to the prompt. It checks the supported vocabulary and
+doesn't measure how well the model understands arbitrary instructions.
 
 ## Window colors
 

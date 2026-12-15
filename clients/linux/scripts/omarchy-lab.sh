@@ -3,8 +3,16 @@
 set -euo pipefail
 umask 077
 ulimit -c 0
-exec </dev/null
 cd "$(dirname "$0")/../../.."
+# Only an explicit app launch opens the control window. Its child receives
+# JSON on stdin. No Wayland or D-Bus socket crosses into the worker.
+if [[ ${1:-} == app ]]; then
+    exec /usr/bin/python3 -B clients/linux/preview/workbench.py
+fi
+if [[ ${1:-} == workspace ]]; then
+    exec 3<&0
+fi
+exec </dev/null
 cache="$PWD/.scratch/omarchy"
 lab="$PWD/clients/linux/omarchy"
 mkdir -p "$cache"/{target,cargo,uv}
@@ -21,6 +29,7 @@ fi
 rust=$(dirname "$(dirname "$(realpath "$cargo")")")
 export PATH="$rust/bin:$PATH"
 extra=()
+limit=105s
 case "${1:-test}" in
     prepare)
         "${low[@]}" "$cargo" fetch --locked --manifest-path clients/Cargo.toml --target x86_64-unknown-linux-gnu
@@ -37,7 +46,15 @@ case "${1:-test}" in
         clients/linux/scripts/omarchy-model.sh verify-tasks
         extra=(--ro-bind "$cache/model" /model --setenv OFALL_TASKS 1)
         ;;
-    *) echo "Usage: $0 [prepare|test|vision|tasks]" >&2; exit 2 ;;
+    workspace|app-test)
+        clients/linux/scripts/omarchy-model.sh verify-tasks >&2
+        extra=(--ro-bind "$cache/model" /model --setenv OFALL_TASKS 1 --setenv OFALL_WORKSPACE 1)
+        limit=260s
+        if [[ $1 == app-test ]]; then
+            extra+=(--setenv OFALL_APP_TEST 1 --ro-bind "$PWD/assets/freefall-logo-dark.png" /opt/logo.png)
+        fi
+        ;;
+    *) echo "Usage: $0 [prepare|test|vision|tasks|app|app-test]" >&2; exit 2 ;;
 esac
 if [[ ! -x "$cache/brain/bin/python" ]]; then
     echo "Run $0 prepare once to populate .scratch/omarchy" >&2
@@ -76,21 +93,39 @@ build=("${low[@]}" "${box[@]}" --ro-bind "$rust" /rust --ro-bind "$PWD/clients" 
        --setenv CARGO_HOME /cargo --setenv CARGO_TARGET_DIR /target --setenv CARGO_BUILD_JOBS 2
        --setenv CARGO_PROFILE_TEST_DEBUG 0 --setenv CARGO_PROFILE_DEV_DEBUG 0
        --setenv PATH /rust/bin:/usr/bin --chdir /src/clients)
-"${build[@]}" cargo test --frozen --features pipewire -p freefall-linux -p freefall-client-core --lib --test session_fake --quiet
-"${build[@]}" cargo test --frozen --features pipewire -p freefall-linux --tests --no-run \
-    --message-format=json-render-diagnostics >"$cache/binaries.json"
+bins=(--ro-bind "$PWD/clients/linux/preview" /opt/preview)
+if [[ ${1:-} == workspace || ${1:-} == app-test ]]; then
+    # Build directly from this invocation. A second open window must not
+    # race another build for a shared list of test binaries.
+    tests=(omarchy_tasks)
+    targets=(--test omarchy_tasks)
+else
+    tests=(omarchy_atspi omarchy_brain omarchy_qt omarchy_takeover omarchy_tasks omarchy_web)
+    targets=(--tests)
+    "${build[@]}" cargo test --frozen --features pipewire -p freefall-linux -p freefall-client-core --lib --test session_fake --quiet
+fi
+catalog=$(mktemp "$cache/binaries.XXXXXX")
+trap 'rm -f "$catalog"' EXIT
+"${build[@]}" cargo test --frozen --features pipewire -p freefall-linux "${targets[@]}" --no-run \
+    --message-format=json-render-diagnostics >"$catalog"
 
-# Expose just the selected executables. Never guess from old target files.
-client=$(jq -er 'select(.target.name=="freefall-linux" and .profile.test==false and .executable) | .executable' "$cache/binaries.json")
-[[ $client == /target/debug/freefall-linux ]] || exit 2
-bins=(--ro-bind "$cache$client" /opt/freefall-linux --ro-bind "$PWD/clients/linux/preview" /opt/preview)
-for test in omarchy_atspi omarchy_brain omarchy_qt omarchy_takeover omarchy_tasks omarchy_web; do
-    exe=$(jq -er --arg name "$test" 'select(.target.name==$name and .profile.test and .executable) | .executable' "$cache/binaries.json")
+if [[ ${#tests[@]} -gt 1 ]]; then
+    client=$(jq -er 'select(.target.name=="freefall-linux" and .profile.test==false and .executable) | .executable' "$catalog")
+    [[ $client == /target/debug/freefall-linux ]] || exit 2
+    bins+=(--ro-bind "$cache$client" /opt/freefall-linux)
+fi
+for test in "${tests[@]}"; do
+    exe=$(jq -er --arg name "$test" 'select(.target.name==$name and .profile.test and .executable) | .executable' "$catalog")
     [[ $exe =~ ^/target/debug/deps/${test}-[a-f0-9]+$ ]] || exit 2
     bins+=(--ro-bind "$cache$exe" "/opt/$test")
 done
+rm -f "$catalog"
+trap - EXIT
+if [[ ${1:-} == workspace ]]; then
+    exec 0<&3 3<&-
+fi
 
-exec "${low[@]}" timeout -k 3s 105s "${box[@]}" "${bins[@]}" "${extra[@]}" \
+exec "${low[@]}" timeout -k 3s "$limit" "${box[@]}" "${bins[@]}" "${extra[@]}" \
     --dev-bind "$gpu" "$gpu" --ro-bind "$device" "$device" --dir /sys/bus/pci \
     --symlink "$render" "/sys/dev/char/$devno" --symlink "$render" "$node" \
     --ro-bind /etc/fonts /etc/fonts \
