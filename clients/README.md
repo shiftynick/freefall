@@ -37,6 +37,10 @@ consent flow, so the headless binaries refuse it).
 
 ## Linux client
 
+For the experimental Hyprland checks, see the [isolated Omarchy lab](linux/omarchy/README.md).
+It exercises two virtual outputs, window capture, takeover and AT-SPI without
+enabling Drive in the desktop client.
+
 ```
 freefall-linux [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME|pid:N]
 ```
