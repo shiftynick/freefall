@@ -202,7 +202,7 @@ pub fn run_with_output(
     for s in &c.said {
         output(format!("say: {s}"));
     }
-    if c.stopped() {
+    if c.stopped() && outcome.is_ok() {
         output("stopped: Esc pressed twice".into());
     }
     if !released.is_empty() {

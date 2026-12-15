@@ -1,4 +1,4 @@
-# Freefall on Omarchy · Phase 3
+# Freefall on Omarchy · Phase 4
 
 This branch builds on Freefall 0.2.0. Run the disposable desktop below to
 exercise the window preview, background actions and takeover without
@@ -21,10 +21,11 @@ a fresh graphical session with a 105-second timeout. Interrupting the launcher
 also ends the session. Build artifacts stay in the ignored scratch directory.
 A nonzero exit means a prerequisite or check failed.
 
-The default run uses the Python brain with a scripted model. For a separate
-check with real local inference, follow the [offline vision instructions](model.md).
-The optional `vision` run repeats the desktop tests and asks SmolVLM to
-identify the background colors of two fresh portal captures.
+The default run uses the Python brain with a scripted model. The optional
+[`tasks` run](model.md#ticket-routing) uses a real local model to route
+four support tickets from a GTK inbox to a Qt draft queue. It starts its own
+disposable desktop. The separate [`vision` run](model.md#window-colors)
+repeats the default tests and asks SmolVLM about two portal captures.
 
 ### Tested environment
 
@@ -34,7 +35,7 @@ identify the background colors of two fresh portal captures.
   xdg-desktop-portal 1.22.1 and xdg-desktop-portal-hyprland 1.5.0.
 - Rust 1.99, Clang, GCC with C++26, pkg-config, wayland-scanner, Python 3.14,
   uv, PySide6 6.12 with Qt Wayland support, GTK 3 with PyGObject, AT-SPI,
-  jq, wtype, D-Bus and gdbus.
+  jq, wtype, wl-clipboard, D-Bus and gdbus.
 - Chromium 159 and Electron 43 (`chromium` and `electron43`), both with
   Wayland and accessibility enabled. Each opens a local HTML file using
   an empty temporary profile.
@@ -49,8 +50,9 @@ Hyprland releases need separate validation.
 | --- | --- | --- |
 | GTK background | Freefall enters text and presses a button with AT-SPI. It filters passwords and rejects stale process identities. | Applications with more complex accessibility trees. |
 | Qt background | A scripted session types Unicode and activates Save in Qt Widgets. The renamed button rejects replay. Coordinate clicks are refused. | The Qt test uses a synthetic frame and an in-memory peer. |
-| Chromium and Electron | A background press changes the page title exactly once. The accessibility table excludes the password field. Reusing the old button and inserting text are refused. All four background cases check foreground focus and cursor position. | These browser versions lack AT-SPI EditableText on the test field. There is no keyboard or clipboard fallback. Browser profiles with other tabs and extensions remain untested. |
-| Takeover | Simulated user input, the lab F12 binding and monitor unload each cancel a batch. A parent keyboard event interrupts a five-second wait during a drag. GTK observes F8 released and the button released back where the drag began. The remaining command is rejected. | Physical input, hotplug, the real stop shortcut and the RemoteDesktop portal. Virtual devices replace portal delivery while exercising the client's hold tracking and cleanup. |
+| Chromium and Electron | Both browsers receive Unicode text through a private pipe and a Save press over AT-SPI. The page confirms trusted input events and the saved value. Password and stale edits are rejected. The lab clipboard, cursor and foreground app stay unchanged. | These builds lack AT-SPI EditableText on the fixture field. The pipe is limited to lab-owned browsers. |
+| Takeover | A parent keyboard event interrupts both a five-second wait and an individual drag command. GTK observes F8 released and the button released where the drag began. The client rejects the interrupted and queued commands. The lab F12 binding and monitor unload also stop the client. | Physical input, hotplug, the real stop shortcut and RemoteDesktop delivery. The lab uses virtual devices. In-flight D-Bus calls must return before the next interruption check. |
+| Ticket routing (optional) | Two private clients share separate live windows with the Python brain. A local model chooses a department from each message. An independent check compares every saved ID and department with the source cases, counts all 11 actions, and checks foreground focus and pointer position. | The workflow is predefined and saves local drafts. Real customer data, arbitrary applications and unsupervised work remain outside this test. |
 | Portal lifecycle | Dismissing the picker makes one request. Closing the share clears the cached frame while the app stays alive. A second use of the same PipeWire remote is refused. | The interactive picker, DMA-BUF, non-Hyprland portals and real display hotplug. |
 | Preview panel | An offscreen Qt panel controls the real client. A TCP listener sees no connection during thumbnail review, cancellation or expiry. The test asks the scripted brain a question and exercises pause, fresh consent, Escape, timeout, loss of the panel connection and close. | A person using the native picker, accessibility of the panel and real model replies in the panel. |
 | Private dry run | Two same-title, same-size GTK windows appear on different virtual outputs. Freefall opens a new share for the second window. The test inspects each of 12 JPEGs for the expected color and rejects pixels from the first window. It checks that the images change, that capture stops on target exit and that stale capture plans fail. | Voice, general model accuracy, production throughput and latency. |
@@ -60,6 +62,20 @@ loopback WebSocket with `fake:demo`. The portal reports a window-local origin.
 The test projects the scripted click back into a verified Hyprland geometry
 snapshot. It must land within one logical point of the second window's center
 at (450, 225) on two 400×600 outputs scaled by 4/3. No click is posted.
+
+### Browser and takeover limits
+
+The browser test starts a fresh profile with an anonymous pipe and a
+single local HTML page. The test helper checks the page URL, field identity,
+visibility, editability and focus before inserting text. It opens no TCP
+debugging port. The normal client still refuses an unsupported AT-SPI edit.
+It never tries to attach to a running browser or paste via the clipboard.
+
+The Wayland input backend checks the stop monitor between portal notifications,
+including individual key events in one Unicode command. The shared client also
+releases held input when it detects a closed connection or a transport error.
+The monitor in this lab belongs to the nested compositor. No plugin or stop
+shortcut is installed in the user's session.
 
 ## Optional preview panel
 
@@ -91,7 +107,8 @@ python3 clients/linux/preview/panel.py --client /path/to/freefall-linux --pid 12
 The lab starts its own video-only WirePlumber session, PipeWire server and
 desktop portals before launching any GUI toolkit. It requests shared-memory
 frames at up to 15 fps. Its temporary XDPH configuration names a test picker
-that can only select a listed fixture by PID, stable ID and compositor address.
+that can only select a listed fixture by PID, stable ID, class, title and
+compositor address.
 The launcher never writes that configuration to the host. The picker format
 depends on [XDPH 1.5](https://github.com/hyprwm/xdg-desktop-portal-hyprland/blob/v1.5.0/src/shared/ScreencopyShared.cpp).
 

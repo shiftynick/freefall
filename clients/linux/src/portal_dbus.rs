@@ -7,6 +7,7 @@
 //! `pipewire` feature.
 
 use std::collections::HashMap;
+use std::ops::ControlFlow::{self, Break, Continue};
 use std::rc::Rc;
 use std::sync::mpsc::Sender;
 use std::time::Duration;
@@ -15,6 +16,7 @@ use freefall_client_core::backend::{Capture, Frame, Input};
 use freefall_client_core::plan::{Held, PlannedEvent};
 use freefall_client_core::privacy::{CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
 use freefall_client_core::protocol::{DisplayInfo, Mode};
+use freefall_client_core::safety::Decision;
 use zbus::blocking::Connection;
 use zbus::proxy::CacheProperties;
 use zbus::zvariant::{ObjectPath, OwnedFd, OwnedObjectPath, OwnedValue, Value};
@@ -549,18 +551,33 @@ impl RemoteInput {
         Ok(())
     }
 
-    fn send(&mut self, events: &[PlannedEvent]) -> Result<(), String> {
+    fn send(
+        &mut self,
+        events: &[PlannedEvent],
+        poll: &mut dyn FnMut() -> Decision,
+    ) -> Result<ControlFlow<Decision>, String> {
         // Validate the entire chord before delivering its first key.
         let batches = events
             .iter()
             .map(|e| input::ops(std::slice::from_ref(e)))
             .collect::<Result<Vec<_>, _>>()?;
+        // The session already polled before this command. One Unicode
+        // event can contain thousands of separate down/up notifications.
+        let mut posted = false;
         for (event, ops) in events.iter().zip(batches) {
             for op in ops {
+                if posted {
+                    let decision = poll();
+                    if decision != Decision::Ignore {
+                        self.needs_release = self.typing.is_some() || !self.held.is_empty();
+                        return Ok(Break(decision));
+                    }
+                }
                 self.deliver(op, event)?;
+                posted = true;
             }
         }
-        Ok(())
+        Ok(Continue(()))
     }
 
     fn release(&mut self, back: bool) -> Result<Vec<String>, String> {
@@ -579,7 +596,7 @@ impl RemoteInput {
         };
         for e in events {
             // One failed release must not strand the remaining holds.
-            if let Err(err) = self.send(&[e]) {
+            if let Err(err) = self.send(&[e], &mut || Decision::Ignore) {
                 failure.get_or_insert(err);
             }
         }
@@ -602,19 +619,34 @@ impl Input for RemoteInput {
         mode: Mode,
         target: Option<TargetBinding>,
     ) -> Result<&'static str, String> {
+        match self.post_interruptible(events, mode, target, &mut || Decision::Ignore)? {
+            Continue(via) => Ok(via),
+            Break(_) => unreachable!("no monitor"),
+        }
+    }
+
+    fn post_interruptible(
+        &mut self,
+        events: &[PlannedEvent],
+        mode: Mode,
+        target: Option<TargetBinding>,
+        poll: &mut dyn FnMut() -> Decision,
+    ) -> Result<ControlFlow<Decision, &'static str>, String> {
         if mode != Mode::Drive {
-            return input::ElementsOnly.post(events, mode, target);
+            return input::ElementsOnly.post(events, mode, target).map(Continue);
         }
         if self.needs_release {
             return Err("portal input still awaiting release".into());
         }
-        if let Err(err) = self.send(events) {
-            if let Err(cleanup) = self.let_go() {
-                return Err(format!("{err} (release failed: {cleanup})"));
+        match self.send(events, poll) {
+            Ok(result) => Ok(result.map_continue(|()| "hid-events")),
+            Err(err) => {
+                if let Err(cleanup) = self.let_go() {
+                    return Err(format!("{err} (release failed: {cleanup})"));
+                }
+                Err(err)
             }
-            return Err(err);
         }
-        Ok("hid-events")
     }
 
     fn held(&self) -> Vec<String> {
@@ -846,6 +878,28 @@ mod remote_input_tests {
             *log.borrow(),
             [shift(true), left(true), left(false), shift(false), left(false)]
         );
+    }
+
+    #[test]
+    fn takeover_between_unicode_notifications_leaves_only_a_private_release() {
+        let (mut input, log) = record(&[]);
+        let text = Unicode {
+            text: "λx".repeat(512)
+        };
+        let outcome = input
+            .post_interruptible(&[text], Mode::Drive, None, &mut || Decision::Interrupt)
+            .unwrap();
+        assert_eq!(outcome, Break(Decision::Interrupt));
+        assert_eq!(input.held(), ["text"]);
+        assert!(input.post(&[KeyDown { key: "a".into() }], Mode::Drive, None).is_err());
+        assert_eq!(log.borrow().len(), 1);
+        assert_eq!(input.let_go().unwrap(), ["text"]);
+        let keysym = keysyms::char_keysym('λ').unwrap();
+        assert_eq!(
+            *log.borrow(),
+            [Op::Key { keysym, press: true }, Op::Key { keysym, press: false }]
+        );
+        assert!(input.held().is_empty());
     }
 
     #[test]

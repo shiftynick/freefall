@@ -471,6 +471,47 @@ fn takeover_during_a_wait_releases_holds_and_nacks_the_wait_itself() {
 }
 
 #[test]
+fn one_monitor_poll_reports_the_strongest_stop_and_released_holds_together() {
+    let (mut c, mut brain, h) = drive_session();
+    command(&mut brain, &mut c, json!([cmd("c1", "hold shift")]));
+    c.set_user_monitor(monitor(vec![vec![CLICK, esc(1.0), esc(1.1), CLICK]]));
+    assert_eq!(c.poll_user().unwrap(), Decision::KillAll);
+    assert!(c.stopped());
+    assert!(h.held.borrow().is_empty());
+    assert_eq!(
+        brain.expect("computer.input.nack"),
+        json!({"scope": "escape", "cmd_ids": [], "released": ["shift"]})
+    );
+    assert!(brain.idle());
+}
+
+#[test]
+fn disconnect_releases_holds_even_if_the_client_is_retained() {
+    for operation in ["receive", "send results", "send frame"] {
+        let (mut c, mut brain, h) = drive_session();
+        command(&mut brain, &mut c, json!([cmd("c1", "hold shift")]));
+        assert_eq!(h.held.borrow().names(), ["shift"]);
+        if operation == "send results" {
+            brain.say("computer.commands", json!({"cmds": [cmd("c2", "hold mouse")]}));
+        }
+        drop(brain);
+        if operation == "send frame" {
+            assert_eq!(c.capture_once().unwrap_err(), "peer gone");
+        } else {
+            let expected = if operation == "receive" {
+                "brain closed the session"
+            } else {
+                "peer gone"
+            };
+            assert_eq!(c.pump(T).unwrap_err(), expected);
+        }
+        assert!(h.held.borrow().is_empty(), "{operation}");
+        assert!(c.stopped());
+        assert!(!c.capture_once().unwrap());
+    }
+}
+
+#[test]
 fn drive_wait_obeys_the_mode_gate_and_never_posts_input() {
     let (mut c, mut brain, h) = drive_session();
     let start = std::time::Instant::now();

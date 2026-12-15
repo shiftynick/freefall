@@ -132,6 +132,22 @@ echo "Private ScreenCast portal ready"
 export GTK_A11Y=atspi NO_AT_BRIDGE=0
 export FREEFALL_FIXTURE_STATUS=/tmp/target.json FREEFALL_OTHER_STATUS=/tmp/other.json
 sleep .3
+if [[ ${OFALL_TASKS:-} == 1 ]]; then
+    # Both task targets stay in the background. A third, unrelated app
+    # keeps focus. Only the two fixture PIDs below may open a portal share.
+    python3 /lab/tickets.py inbox &
+    inbox=$!
+    for _ in {1..100}; do [[ -s /tmp/inbox.json ]] && break; sleep .04; done
+    QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1 QT_QPA_PLATFORM=wayland python3 /lab/tickets.py drafts &
+    drafts=$!
+    for _ in {1..100}; do [[ -s /tmp/drafts.json ]] && break; sleep .04; done
+    printf "%s\n" "$inbox" "$drafts" >/tmp/fixture-pids
+    python3 /opt/gtk_fixture.py "$FREEFALL_OTHER_STATUS" --name freefall-other &
+    for _ in {1..100}; do [[ -s $FREEFALL_OTHER_STATUS ]] && break; sleep .04; done
+    hyprctl plugin load /tmp/activity.so
+    timeout -k 2s 80s /opt/brain/bin/python /lab/tasks.py
+    exit 0
+fi
 python3 /opt/gtk_fixture.py "$FREEFALL_FIXTURE_STATUS" --name freefall-fixture --color '#2050c0' &
 first=$!
 for _ in {1..100}; do [[ -s $FREEFALL_FIXTURE_STATUS ]] && break; sleep .04; done

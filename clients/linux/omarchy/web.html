@@ -3,16 +3,29 @@
 <meta charset="utf-8">
 <title>Web fixture ready</title>
 <style>input, button { display: block; width: 125px; margin: 4px; }</style>
-<input aria-label="Web name" id="name" value="Original">
-<input aria-label="Web password" type="password" value="web-hidden-sentinel">
+<input aria-label="Web name" id="name" type="text" value="Original">
+<input aria-label="Web password" id="password" type="password" value="web-hidden-sentinel">
 <button id="save">Web save</button>
 <script>
     const field = document.getElementById("name");
     const save = document.getElementById("save");
     let presses = 0;
+    const events = [];
+    for (const kind of ["beforeinput", "input"]) {
+        document.addEventListener(kind, event => {
+            if (event.target !== field || !event.isTrusted || event.inputType !== "insertText") {
+                events.push("unexpected");
+            } else {
+                events.push(kind);
+            }
+            document.title = "Web events " + events.join(",") + " " + field.value;
+        });
+    }
     save.addEventListener("click", () => {
         save.textContent = "Web saved";
         document.title = "Web saved " + ++presses + " " + field.value;
+        // An identical replacement must invalidate a previously bound field.
+        field.replaceWith(field.cloneNode(true));
     });
 </script>
 </html>

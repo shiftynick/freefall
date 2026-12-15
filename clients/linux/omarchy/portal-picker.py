@@ -28,13 +28,17 @@ if not selection.exists():
     raise SystemExit(0)
 
 # XDPH 1.5 sends its window list with both an opaque selection handle and
-# the matching compositor address. The two fixture titles are identical.
+# the matching compositor address. Only the named fixtures are selectable.
 clients = json.loads(subprocess.check_output(["hyprctl", "-j", "clients"]))
 pids = {int(pid) for pid in Path("/tmp/fixture-pids").read_text().splitlines()}
 stable_id = selection.read_text()
 (window,) = (c for c in clients if c["pid"] in pids and c["stableId"] == stable_id and c["mapped"] and c["visible"])
 address = int(window["address"], 16)
 entries = os.environ["XDPH_WINDOW_SHARING_LIST"].split("[HA>]")
-pattern = rf"(\d+)\[HC>\]fixture\.py\[HT>\]Identical\[HE>\]{address}"
+allowed = {("fixture.py", "Identical"), ("ofall-inbox", "Support inbox"), ("ofall-drafts", "Local drafts")}
+app, title = window["class"], window["title"]
+if (app, title) not in allowed:
+    raise SystemExit("Unrecognized lab fixture")
+pattern = rf"(\d+)\[HC>\]{re.escape(app)}\[HT>\]{re.escape(title)}\[HE>\]{address}"
 (handle,) = (m[1] for entry in entries if (m := re.fullmatch(pattern, entry)))
 print(f"[SELECTION]/window:{handle}")

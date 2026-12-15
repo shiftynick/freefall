@@ -37,11 +37,12 @@ consent flow, so the headless binaries refuse it).
 
 ## Linux client
 
-The [isolated Omarchy lab](linux/omarchy/README.md) exercises a Qt window
-preview, ScreenCast and PipeWire, interruption of a simulated drag, and
-background actions in GTK, Qt, Chromium and Electron. The browser fixtures
-support button presses but reject background typing. An optional
-[offline vision check](linux/omarchy/model.md) runs a small local model.
+The [isolated Omarchy lab](linux/omarchy/README.md) exercises a Qt preview,
+ScreenCast and PipeWire, takeover during a drag, and background actions in
+GTK, Qt, Chromium and Electron. The lab can insert Unicode into fresh test
+browsers through a private pipe. The regular client still requires AT-SPI
+EditableText. Optional [offline model checks](linux/omarchy/model.md) cover
+window images and routing support tickets between two disposable apps.
 The preview is dry-run only. Headless Drive remains disabled.
 
 ```

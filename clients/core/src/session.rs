@@ -6,6 +6,7 @@
 //! client without UI, Esc twice stops everything.
 
 use std::collections::VecDeque;
+use std::ops::ControlFlow::{self, Break, Continue};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -49,6 +50,23 @@ impl ClientConfig {
 /// Drains the user's input since the last call (the OS monitor).
 pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 
+// A backend can borrow the monitor and arbiter while it still owns the
+// input device. Defer release and a single NACK until it hands that back.
+fn poll_monitor(monitor: &mut Option<UserMonitor>, arbiter: &mut InputArbiter, busy: bool) -> Decision {
+    let Some(monitor) = monitor else {
+        return Decision::Ignore;
+    };
+    let mut strongest = Decision::Ignore;
+    for event in monitor() {
+        match arbiter.observe(event, busy) {
+            Decision::KillAll => strongest = Decision::KillAll,
+            Decision::Interrupt if strongest == Decision::Ignore => strongest = Decision::Interrupt,
+            _ => {}
+        }
+    }
+    strongest
+}
+
 const KEEP_FRAMES: usize = 16;
 const KEEP_TABLES: usize = 8;
 
@@ -69,7 +87,8 @@ pub struct Client<T: Transport> {
     in_flight: Vec<String>,
     stopped: bool,
     /// The OS user-input monitor (low-level hooks on Windows), polled between
-    /// brain messages, before every command and throughout Drive waits.
+    /// brain messages, before commands, during Drive waits and by backends
+    /// that can pause between input events.
     monitor: Option<UserMonitor>,
     /// Local-only notes (never sent to the brain or a model).
     pub log: Vec<String>,
@@ -113,10 +132,18 @@ impl<T: Transport> Client<T> {
         self.stopped
     }
 
+    // Embedders may retain the client after an I/O error. Never wait for
+    // Drop to release a hold when the brain can no longer end it.
+    fn disconnect(&mut self) {
+        self.stopped = true;
+        self.in_flight.clear();
+        self.release_input();
+    }
+
     fn send(&mut self, kind: &str, data: &impl Serialize) -> Result<(), String> {
         self.ids += 1;
         let text = encode(kind, self.session.as_deref(), self.now(), self.ids, data);
-        self.t.send_text(text)
+        self.t.send_text(text).inspect_err(|_| self.disconnect())
     }
 
     fn binding(&self) -> Option<TargetBinding> {
@@ -192,7 +219,8 @@ impl<T: Transport> Client<T> {
         let seq = self.seq;
         let size = [frame.width, frame.height];
         self.t
-            .send_binary(media::encode(MediaKind::ScreenFrame, self.now(), seq, &frame.jpeg))?;
+            .send_binary(media::encode(MediaKind::ScreenFrame, self.now(), seq, &frame.jpeg))
+            .inspect_err(|_| self.disconnect())?;
         let private = plan.keep.is_some();
         let meta = FrameMeta {
             seq,
@@ -262,9 +290,12 @@ impl<T: Transport> Client<T> {
 
     /// Receive and handle at most one message.
     pub fn pump(&mut self, timeout: Duration) -> Result<Option<BrainEvent>, String> {
-        let text = match self.t.recv(timeout)? {
+        let text = match self.t.recv(timeout).inspect_err(|_| self.disconnect())? {
             None | Some(Incoming::Binary(_)) => return Ok(None), // agent voice: not in this skeleton
-            Some(Incoming::Closed) => return Err("brain closed the session".into()),
+            Some(Incoming::Closed) => {
+                self.disconnect();
+                return Err("brain closed the session".into());
+            }
             Some(Incoming::Text(t)) => t,
         };
         let event = BrainEvent::parse(&text)?;
@@ -365,7 +396,11 @@ impl<T: Transport> Client<T> {
         let outcome = line.and_then(|line| self.run(c, line));
         let at = self.now();
         Ok(Some(match outcome {
-            Ok(observed) => CommandResult {
+            Ok(Break(decision)) => {
+                self.handle_decision(decision)?;
+                return Ok(None);
+            }
+            Ok(Continue(observed)) => CommandResult {
                 cmd_id: c.cmd_id.clone(),
                 ok: true,
                 at,
@@ -393,24 +428,24 @@ impl<T: Transport> Client<T> {
         Ok(line)
     }
 
-    fn run(&mut self, c: &WireCommand, line: Line) -> Result<Value, String> {
+    fn run(&mut self, c: &WireCommand, line: Line) -> Result<ControlFlow<Decision, Value>, String> {
         if !line.posts_input() {
-            return Ok(json!({ "via": "noop" }));
+            return Ok(Continue(json!({ "via": "noop" })));
         }
         let target = self.binding();
         if line.is_element() {
-            return self.run_element(c, &line);
+            return self.run_element(c, &line).map(Continue);
         }
         if matches!(&line, Line::Release { key } if key == "all") {
             if self.cfg.mode == Mode::DryRun {
-                return Ok(json!({ "via": "dry-run", "planned": ["release all"] }));
+                return Ok(Continue(json!({ "via": "dry-run", "planned": ["release all"] })));
             }
             // The brain's own `release all` ends a drag where the pointer is.
             let released = self.release(false);
-            return Ok(json!({ "via": "hid-events", "released": released }));
+            return Ok(Continue(json!({ "via": "hid-events", "released": released })));
         }
         if let Line::Open { target } = &line {
-            return self.open(target);
+            return self.open(target).map(Continue);
         }
         let seq = c.frame_seq.or(c.seq).ok_or("no_frame_mapping")?;
         let mapping = self
@@ -422,10 +457,16 @@ impl<T: Transport> Client<T> {
         let events = plan::plan(&line, &mapping)?;
         if self.cfg.mode == Mode::DryRun {
             let planned: Vec<String> = events.iter().map(ToString::to_string).collect();
-            return Ok(json!({ "via": "dry-run", "planned": planned }));
+            return Ok(Continue(json!({ "via": "dry-run", "planned": planned })));
         }
-        match self.b.input.post(&events, self.cfg.mode, target) {
-            Ok(via) => Ok(json!({ "via": via })),
+        let busy = self.agent_busy();
+        let mut poll = || poll_monitor(&mut self.monitor, &mut self.arbiter, busy);
+        match self
+            .b
+            .input
+            .post_interruptible(&events, self.cfg.mode, target, &mut poll)
+        {
+            Ok(result) => Ok(result.map_continue(|via| json!({ "via": via }))),
             Err(e) => {
                 // Part of the events may have gone out: let go of anything
                 // the agent still holds before reporting the failure.
@@ -463,8 +504,8 @@ impl<T: Transport> Client<T> {
         }
     }
 
-    /// The OS user-input monitor, polled between brain messages and before
-    /// every command, and during Drive waits.
+    /// The OS user-input monitor, polled between brain messages, before
+    /// commands and during interruptible input and Drive waits.
     pub fn set_user_monitor(&mut self, monitor: UserMonitor) {
         self.monitor = Some(monitor);
     }
@@ -472,19 +513,9 @@ impl<T: Transport> Client<T> {
     /// Feed everything the user did since the last poll to the session.
     /// Returns the strongest decision (KillAll over Interrupt over Ignore).
     pub fn poll_user(&mut self) -> Result<Decision, String> {
-        let events = match self.monitor.as_mut() {
-            Some(m) => m(),
-            None => return Ok(Decision::Ignore),
-        };
-        let mut strongest = Decision::Ignore;
-        for e in events {
-            match self.on_user_event(e)? {
-                Decision::KillAll => strongest = Decision::KillAll,
-                Decision::Interrupt if strongest == Decision::Ignore => strongest = Decision::Interrupt,
-                _ => {}
-            }
-        }
-        Ok(strongest)
+        let busy = self.agent_busy();
+        let decision = poll_monitor(&mut self.monitor, &mut self.arbiter, busy);
+        self.handle_decision(decision)
     }
 
     /// `open "name"`: no input events. A session with a target app opens only
@@ -568,9 +599,16 @@ impl<T: Transport> Client<T> {
     /// guide mode (the user keeps working elsewhere there). Esc twice applies
     /// in every mode. Both let go of whatever the agent holds.
     pub fn on_user_event(&mut self, e: UserEvent) -> Result<Decision, String> {
-        let interrupts = !matches!(self.cfg.mode, Mode::Background | Mode::Guide);
-        let busy = interrupts && (!self.in_flight.is_empty() || !self.b.input.held().is_empty());
-        let d = self.arbiter.observe(e, busy);
+        let d = self.arbiter.observe(e, self.agent_busy());
+        self.handle_decision(d)
+    }
+
+    fn agent_busy(&self) -> bool {
+        !matches!(self.cfg.mode, Mode::Background | Mode::Guide)
+            && (!self.in_flight.is_empty() || !self.b.input.held().is_empty())
+    }
+
+    fn handle_decision(&mut self, d: Decision) -> Result<Decision, String> {
         let scope = match d {
             Decision::Ignore => return Ok(d),
             Decision::Interrupt => NackScope::UserInput,

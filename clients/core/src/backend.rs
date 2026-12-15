@@ -1,9 +1,12 @@
 //! The OS seams. Each client implements these for its platform; `fakes`
 //! implements them for tests on any OS.
 
+use std::ops::ControlFlow;
+
 use crate::plan::PlannedEvent;
 use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
 use crate::protocol::{AxElement, DisplayInfo, Mode};
+use crate::safety::Decision;
 
 /// One encoded frame.
 #[derive(Debug, Clone)]
@@ -56,6 +59,19 @@ pub trait Input {
         mode: Mode,
         target: Option<TargetBinding>,
     ) -> Result<&'static str, String>;
+    /// The session polls just before posting. Backends that split a command
+    /// into separate OS calls can also poll between them. On takeover, stop
+    /// posting and return the decision with holds intact for the session to
+    /// release and report in its NACK. Atomic backends need only implement post.
+    fn post_interruptible(
+        &mut self,
+        events: &[PlannedEvent],
+        mode: Mode,
+        target: Option<TargetBinding>,
+        _poll: &mut dyn FnMut() -> Decision,
+    ) -> Result<ControlFlow<Decision, &'static str>, String> {
+        self.post(events, mode, target).map(ControlFlow::Continue)
+    }
     /// Keys and buttons the agent holds down now (`plan::Held::names`). A
     /// backend that posts system input tracks them, leaves them out of its
     /// "user holds a modifier" check, and lets go of them in `release_all`.

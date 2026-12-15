@@ -33,7 +33,11 @@ case "${1:-test}" in
         clients/linux/scripts/omarchy-model.sh verify
         extra=(--ro-bind "$cache/model" /model --setenv OFALL_VISION 1)
         ;;
-    *) echo "Usage: $0 [prepare|test|vision]" >&2; exit 2 ;;
+    tasks)
+        clients/linux/scripts/omarchy-model.sh verify-tasks
+        extra=(--ro-bind "$cache/model" /model --setenv OFALL_TASKS 1)
+        ;;
+    *) echo "Usage: $0 [prepare|test|vision|tasks]" >&2; exit 2 ;;
 esac
 if [[ ! -x "$cache/brain/bin/python" ]]; then
     echo "Run $0 prepare once to populate .scratch/omarchy" >&2
@@ -80,7 +84,7 @@ build=("${low[@]}" "${box[@]}" --ro-bind "$rust" /rust --ro-bind "$PWD/clients" 
 client=$(jq -er 'select(.target.name=="freefall-linux" and .profile.test==false and .executable) | .executable' "$cache/binaries.json")
 [[ $client == /target/debug/freefall-linux ]] || exit 2
 bins=(--ro-bind "$cache$client" /opt/freefall-linux --ro-bind "$PWD/clients/linux/preview" /opt/preview)
-for test in omarchy_atspi omarchy_brain omarchy_qt omarchy_takeover omarchy_web; do
+for test in omarchy_atspi omarchy_brain omarchy_qt omarchy_takeover omarchy_tasks omarchy_web; do
     exe=$(jq -er --arg name "$test" 'select(.target.name==$name and .profile.test and .executable) | .executable' "$cache/binaries.json")
     [[ $exe =~ ^/target/debug/deps/${test}-[a-f0-9]+$ ]] || exit 2
     bins+=(--ro-bind "$cache$exe" "/opt/$test")

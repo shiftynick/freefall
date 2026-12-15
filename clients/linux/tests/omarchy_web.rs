@@ -5,6 +5,8 @@
 #[path = "omarchy/background.rs"]
 pub mod background;
 mod omarchy;
+#[path = "omarchy/web_pipe.rs"]
+mod web_pipe;
 
 use std::process::Command;
 
@@ -20,13 +22,16 @@ fn has_protected_field(nodes: &[AxNode]) -> bool {
     })
 }
 
-fn saved_once(pid: u32) -> bool {
+fn clipboard_unchanged() -> bool {
+    let result = Command::new("wl-paste").arg("--no-newline").output().unwrap();
+    result.status.success() && result.stdout == b"Lab clipboard sentinel"
+}
+
+fn shows(pid: u32, title: &str) -> bool {
     let out = Command::new("hyprctl").args(["-j", "clients"]).output().unwrap();
     assert!(out.status.success());
     let windows: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
-    windows
-        .iter()
-        .any(|w| w["pid"] == pid && w["title"] == "Web saved 1 Original")
+    windows.iter().any(|w| w["pid"] == pid && w["title"] == title)
 }
 
 #[test]
@@ -57,13 +62,28 @@ fn web_background() {
         .find(|e| e.role == "button" && e.title.as_deref() == Some("Web save"))
         .unwrap();
     assert_eq!(field.value.as_deref(), Some("Original"));
+    wait_for("disposable clipboard", clipboard_unchanged);
     assert_eq!(
         ax.act(target, field, &AxAction::Insert("Ada".into())),
         Err("bad_command: this field does not support background text insertion".into())
     );
     foreground.assert_unchanged();
+    assert!(clipboard_unchanged());
+    // Only the launcher's private pipe can exercise this separate lab path.
+    // A rejected AT-SPI action never turns on browser automation in Freefall.
+    let mut pipe = web_pipe::FixturePipe::attach();
+    let protected = pipe.bind("Web password");
+    assert_eq!(pipe.insert(&protected, "never"), Err("protected"));
+    let handle = pipe.bind(field.title.as_deref().unwrap());
+    pipe.insert(&handle, "Zoë λ 🧪").unwrap();
+    wait_for("browser input events", || {
+        shows(pid, "Web events beforeinput,input Zoë λ 🧪Original")
+    });
+    foreground.assert_unchanged();
+    assert!(clipboard_unchanged());
     assert_eq!(ax.act(target, button, &AxAction::Press), Ok("ax-press"));
-    wait_for("browser click and unmodified text", || saved_once(pid));
+    let saved = "Web saved 1 Zoë λ 🧪Original";
+    wait_for("browser save and Unicode text", || shows(pid, saved));
     wait_for("renamed web button", || {
         let tree = ax.tree(target, region, frame).unwrap();
         let (next, _) = element_table(&tree, target, frame);
@@ -71,6 +91,11 @@ fn web_background() {
             .any(|e| e.role == "button" && e.title.as_deref() == Some("Web saved"))
     });
     assert_eq!(ax.act(target, button, &AxAction::Press), Err("stale_target".into()));
-    assert!(saved_once(pid));
+    assert_eq!(pipe.insert(&handle, "never"), Err("stale"));
+    assert!(shows(pid, saved));
+    assert!(clipboard_unchanged());
     foreground.assert_unchanged();
+    eprintln!(
+        "Trusted Unicode input and Save verified. Password and stale edits refused. GTK focus, cursor and lab clipboard unchanged."
+    );
 }

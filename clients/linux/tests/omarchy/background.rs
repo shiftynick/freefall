@@ -12,7 +12,7 @@ use freefall_linux::ax::AtspiAx;
 use freefall_linux::proc::ProcProbe;
 use serde_json::Value;
 
-fn hyprctl(query: &str) -> Value {
+pub fn hyprctl(query: &str) -> Value {
     let reply = Command::new("hyprctl").args(["-j", query]).output().unwrap();
     assert!(reply.status.success(), "hyprctl {query} failed");
     serde_json::from_slice(&reply.stdout).unwrap()

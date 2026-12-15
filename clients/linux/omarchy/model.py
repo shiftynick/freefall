@@ -7,6 +7,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+from contextlib import contextmanager
 from io import BytesIO
 from pathlib import Path
 
@@ -54,7 +55,7 @@ def samples() -> list[Frame]:
     return frames
 
 
-async def check(server: subprocess.Popen, frames: list[Frame]) -> None:
+async def wait_ready(server: subprocess.Popen) -> None:
     async with httpx.AsyncClient(trust_env=False, timeout=1) as http:
         for _ in range(200):
             if server.poll() is not None:
@@ -68,6 +69,9 @@ async def check(server: subprocess.Popen, frames: list[Frame]) -> None:
         else:
             raise TimeoutError("llama-server failed to start")
 
+
+async def check(server: subprocess.Popen, frames: list[Frame]) -> None:
+    await wait_ready(server)
     cfg = Config(base_urls={"openai-compatible": f"{URL}/v1"})
     if cfg.base_url("openai-compatible") != f"{URL}/v1" or cfg.api_key("openai-compatible"):
         raise RuntimeError("This test only accepts the private, keyless llama-server")
@@ -90,20 +94,25 @@ async def check(server: subprocess.Popen, frames: list[Frame]) -> None:
         await aclose_all()
 
 
-def main() -> None:
-    frames = samples()
-    subprocess.run(["sha256sum", "-c", "--strict", "--quiet", "/lab/model.sha256"], cwd="/model", check=True)
+@contextmanager
+def local_server(*, tasks: bool = False):
+    manifest = "/lab/tasks.sha256" if tasks else "/lab/model.sha256"
+    subprocess.run(["sha256sum", "-c", "--strict", "--quiet", manifest], cwd="/model", check=True)
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         subprocess.run(["tar", "-xzf", "/model/llama-b13356-bin-ubuntu-x64.tar.gz"], cwd=tmp, check=True)
         runtime = Path(tmp) / "llama-b13356"
-        args = [str(runtime / "llama-server"), "-m", f"/model/{MODEL}", "--mmproj", f"/model/mmproj-{MODEL}"]
-        args += ["--alias", "smolvlm", "--device", "none", "--no-mmproj-offload", "--offline", "--no-ui", "--no-warmup"]
+        args = [str(runtime / "llama-server")]
+        if tasks:
+            args += ["-m", "/model/qwen2.5-0.5b-instruct-q4_k_m.gguf", "--alias", "triage"]
+        else:
+            args += ["-m", f"/model/{MODEL}", "--mmproj", f"/model/mmproj-{MODEL}", "--alias", "smolvlm"]
+        args += ["--device", "none", "--no-mmproj-offload", "--offline", "--no-ui", "--no-warmup"]
         args += ["-t", "2", "-tb", "2", "--threads-http", "1", "--parallel", "1", "-c", "1024"]
         args += ["--host", "127.0.0.1", "--port", "19433", "--seed", "1", "-lv", "1"]
         env = {"PATH": "/usr/bin", "HOME": tmp, "LD_LIBRARY_PATH": str(runtime), "OMP_NUM_THREADS": "2"}
         server = subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL)
         try:
-            asyncio.run(asyncio.wait_for(check(server, frames), 45))
+            yield server
         finally:
             server.terminate()
             try:
@@ -114,4 +123,6 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    frames = samples()
+    with local_server() as server:
+        asyncio.run(asyncio.wait_for(check(server, frames), 45))
