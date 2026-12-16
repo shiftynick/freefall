@@ -42,11 +42,12 @@ ScreenCast and PipeWire, takeover during a drag, and background actions in
 GTK, Qt, Chromium and Electron. The lab can insert Unicode into fresh test
 browsers through a private pipe. The regular client still requires AT-SPI
 EditableText. Optional [offline model checks](linux/omarchy/model.md) cover
-window images and routing support tickets between two disposable apps.
-The [Qt task window](linux/omarchy/README.md#try-the-task-window) lets you
-choose those demo apps, review each suggestion and approve or decline each
-draft. The separate window preview is dry-run only. Headless Drive remains
-disabled.
+window images, ticket routing and meeting notes. The
+[Qt task window](linux/omarchy/README.md#try-the-task-window) can read
+meeting notes in a fresh Chromium profile and write only approved lines to
+a temporary LibreOffice Writer document. It also supports the two-app
+ticket demo. The separate window preview is dry-run only. Headless Drive
+remains disabled.
 
 ```
 freefall-linux [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME|pid:N]

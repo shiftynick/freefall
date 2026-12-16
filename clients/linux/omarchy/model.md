@@ -1,5 +1,29 @@
 # Optional offline model checks
 
+## Meeting notes
+
+Use the [same preparation commands](#ticket-routing) as the ticket workflow.
+Run `clients/linux/scripts/omarchy-model.sh notes-plan-test` to exercise the
+[meeting planner](notes_plan.py) offline without a graphical session.
+
+The request parser checks the whole instruction and whether Writer is
+requested. Qwen must agree on the topic. Each note then gets an independent
+classification as an action, decision or other context. Only the original
+lines can become document content. The model cannot generate commands,
+file paths or replacement text.
+
+Eight supported requests passed. On the [31 synthetic notes](notes_plan_test.py)
+used during development, the model labeled 25 correctly. It selected five
+context lines and treated one decision as an action. This sample includes
+the five demo notes and was used to tune the prompt. Review each selection.
+
+To test the [Qt workflow](README.md#meeting-notes) in a disposable graphical
+session, run `clients/linux/scripts/omarchy-lab.sh notes-test`. The default
+`write` case verifies a corrected selection in the actual ODT file. Append
+`read`, `scope`, `decline`, `replay`, `invalid` or `changed` for a
+read-only task, missing app permission, refusal, stale approval, invalid line
+index or a file that appears during review. Each run starts a new sandbox.
+
 ## Ticket routing
 
 Run the two preparation commands from the repository root once. They use the

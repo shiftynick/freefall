@@ -1,31 +1,64 @@
-# Freefall on Omarchy · Phase 5
+# Freefall on Omarchy · Phase 6
 
-This branch adds a [Qt task window](../preview/workbench.py) to Freefall
-0.2.0. Try a support workflow with a local model, a disposable GTK inbox
-and a Qt drafts app. The worker has no access to your desktop. Headless
-Drive remains disabled.
+The [Qt task window](../preview/workbench.py) can turn short meeting notes
+into a reviewed document using Chromium, LibreOffice Writer and a local
+model. The support ticket demo is still available. Each task gets its own
+offline desktop with disposable profiles. Headless Drive remains disabled.
 
 ## Try the task window
 
 From the repository root, prepare the dependencies and the
-[local model](model.md#ticket-routing) once. Skip this step if you already
-ran the Phase 4 ticket demo.
+[local model](model.md#ticket-routing) once. The meeting workflow uses the
+same cache as the Phase 4 and 5 ticket demos.
 
 ```sh
 clients/linux/scripts/omarchy-lab.sh prepare
 clients/linux/scripts/omarchy-model.sh prepare-tasks
 ```
 
-For a fully offscreen test, run `clients/linux/scripts/omarchy-lab.sh app-test`.
+For a fully offscreen test, run `clients/linux/scripts/omarchy-lab.sh notes-test`.
 To open **one visible control window** yourself, run
 
 ```sh
 clients/linux/scripts/omarchy-lab.sh app
 ```
 
-Choose an example to fill in the task and select the apps. You can edit
-both before pressing **Plan task**. Only then does the launcher build the
-worker and start a fresh headless desktop. Allow time for the first build.
+Only **Plan task** starts the worker and its headless desktop. Allow time
+for the first build. **Stop**, Escape with the panel focused or closing
+the panel ends the task. Reviews expire after at most 60 seconds within
+a 220-second worker deadline.
+
+### Meeting notes
+
+1. Try the sample or type up to six short notes, one per line, with at most
+   96 printable characters each. Blank lines and surrounding spaces are
+   ignored. The worker opens the notes as an inert local page in Chromium.
+2. Choose a preset or enter a supported request, then press **Plan task**.
+   **Find actions** reads the page without opening Writer. You can also type
+   `List the decisions`. **Draft actions**, **Draft decisions** and
+   **Draft brief** open a blank Writer document for review.
+3. Check the selected lines. The model can miss a decision or mistake a
+   comment for a task. Add or remove lines before approving the selection.
+   The brief includes actions and decisions in their original order.
+4. Approval writes the displayed heading and checked source lines to a
+   temporary OpenDocument file. The worker compares the open document and
+   saved file with the approved text. The file and profiles disappear when
+   the task ends. You can select the result text in the panel to keep it.
+
+The [read-only Chromium client](../tests/omarchy_notes.rs) uses a private
+portal stream and AT-SPI. It checks the launched process, profile, window
+identity and numbered labels. The [worker](notes.py) checks the captured
+text against the supplied notes and requires a fresh frame after review.
+The [Writer helper](writer.py) uses LibreOffice's UNO API over a private
+pipe, with a fresh profile, a single blank document and a fixed output
+path inside the sandbox. It refuses an existing file or a changed document.
+No browser debugging port or clipboard transfer is used for this workflow.
+Existing tabs, arbitrary websites and personal files are outside its scope.
+
+### Support tickets
+
+Select **Support tickets** and choose an example. You can edit the task
+and app selection before pressing **Plan task**.
 
 | Example | Apps needed | Result |
 | --- | --- | --- |
@@ -35,9 +68,7 @@ worker and start a fresh headless desktop. Allow time for the first build.
 
 Check the suggested department and change it if needed. **Approve draft**
 authorizes just that draft. For a batch, Freefall verifies the saved row
-before advancing the demo inbox and asking again. **Decline**, **Stop**,
-Escape while the window is focused, or closing the window ends the task.
-Each review allows up to 60 seconds within a 220-second worker deadline.
+before advancing the demo inbox and asking again. **Decline** ends the task.
 The temporary desktop and drafts disappear at the end. The summary remains
 in the control window. No customer receives a message.
 
@@ -83,6 +114,9 @@ repeats the default tests and asks SmolVLM about two portal captures.
 - Chromium 159 and Electron 43 (`chromium` and `electron43`), both with
   Wayland and accessibility enabled. Each opens a local HTML file using
   an empty temporary profile.
+- Meeting tasks use Chromium 159 and the Arch LibreOffice 26.8.3 installation
+  with its GTK 3 backend and system Python UNO bindings. The notes launcher
+  also mounts the system's `/etc/libreoffice` read-only.
 
 The launcher picks an Intel render node. To try another Mesa device, set
 `OFALL_RENDER_NODE` to its render node under `/dev/dri`. Other drivers and
@@ -92,6 +126,7 @@ Hyprland releases need separate validation.
 
 | Test | Verified in the lab | Still unverified |
 | --- | --- | --- |
+| Meeting notes (`notes-test`) | The offscreen panel changes a selection and checks the exact Unicode text in the saved Writer file. An unrelated GTK window retains focus. | General web pages, existing documents, real user profiles and arbitrary applications. |
 | GTK background | Freefall enters text and presses a button with AT-SPI. It filters passwords and rejects stale process identities. | Applications with more complex accessibility trees. |
 | Qt background | A scripted session types Unicode and activates Save in Qt Widgets. The renamed button rejects replay. Coordinate clicks are refused. | The Qt test uses a synthetic frame and an in-memory peer. |
 | Chromium and Electron | Both browsers receive Unicode text through a private pipe and a Save press over AT-SPI. The page confirms trusted input events and the saved value. Password and stale edits are rejected. The lab clipboard, cursor and foreground app stay unchanged. | These builds lack AT-SPI EditableText on the fixture field. The pipe is limited to lab-owned browsers. |

@@ -9,7 +9,7 @@ cd "$(dirname "$0")/../../.."
 if [[ ${1:-} == app ]]; then
     exec /usr/bin/python3 -B clients/linux/preview/workbench.py
 fi
-if [[ ${1:-} == workspace ]]; then
+if [[ ${1:-} == workspace || ${1:-} == notes ]]; then
     exec 3<&0
 fi
 exec </dev/null
@@ -46,15 +46,24 @@ case "${1:-test}" in
         clients/linux/scripts/omarchy-model.sh verify-tasks
         extra=(--ro-bind "$cache/model" /model --setenv OFALL_TASKS 1)
         ;;
-    workspace|app-test)
+    workspace|app-test|notes|notes-test)
         clients/linux/scripts/omarchy-model.sh verify-tasks >&2
         extra=(--ro-bind "$cache/model" /model --setenv OFALL_TASKS 1 --setenv OFALL_WORKSPACE 1)
         limit=260s
-        if [[ $1 == app-test ]]; then
+        if [[ $1 == notes || $1 == notes-test ]]; then
+            extra+=(--setenv OFALL_NOTES 1 --ro-bind /etc/libreoffice /etc/libreoffice)
+            if [[ $1 == notes-test ]]; then
+                case "${2:-write}" in
+                    write|read|decline|replay|scope|changed|invalid) extra+=(--setenv OFALL_NOTES_TEST "${2:-write}") ;;
+                    *) echo "Choose write, read, decline, replay, scope, changed or invalid." >&2; exit 2 ;;
+                esac
+            fi
+        fi
+        if [[ $1 == app-test || $1 == notes-test ]]; then
             extra+=(--setenv OFALL_APP_TEST 1 --ro-bind "$PWD/assets/freefall-logo-dark.png" /opt/logo.png)
         fi
         ;;
-    *) echo "Usage: $0 [prepare|test|vision|tasks|app|app-test]" >&2; exit 2 ;;
+    *) echo "Usage: $0 [prepare|test|vision|tasks|app|app-test|notes-test]" >&2; exit 2 ;;
 esac
 if [[ ! -x "$cache/brain/bin/python" ]]; then
     echo "Run $0 prepare once to populate .scratch/omarchy" >&2
@@ -94,7 +103,10 @@ build=("${low[@]}" "${box[@]}" --ro-bind "$rust" /rust --ro-bind "$PWD/clients" 
        --setenv CARGO_PROFILE_TEST_DEBUG 0 --setenv CARGO_PROFILE_DEV_DEBUG 0
        --setenv PATH /rust/bin:/usr/bin --chdir /src/clients)
 bins=(--ro-bind "$PWD/clients/linux/preview" /opt/preview)
-if [[ ${1:-} == workspace || ${1:-} == app-test ]]; then
+if [[ ${1:-} == notes || ${1:-} == notes-test ]]; then
+    tests=(omarchy_notes)
+    targets=(--test omarchy_notes)
+elif [[ ${1:-} == workspace || ${1:-} == app-test ]]; then
     # Build directly from this invocation. A second open window must not
     # race another build for a shared list of test binaries.
     tests=(omarchy_tasks)
@@ -121,7 +133,7 @@ for test in "${tests[@]}"; do
 done
 rm -f "$catalog"
 trap - EXIT
-if [[ ${1:-} == workspace ]]; then
+if [[ ${1:-} == workspace || ${1:-} == notes ]]; then
     exec 0<&3 3<&-
 fi
 

@@ -70,13 +70,26 @@ class Review:
                 if (
                     not self.pending
                     or self.pending.done()
-                    or reply.keys() != {"op", "token", "department"}
-                    or reply["op"] != "approve"
-                    or reply["token"] != self.token
-                    or reply["department"] not in DEPARTMENTS
+                    or reply.get("op") != "approve"
+                    or reply.get("token") != self.token
                 ):
                     raise ValueError("Invalid, expired or repeated approval")
-                self.pending.set_result(reply["department"])
+                if self.line_count:
+                    # A selection can only refer to complete lines from the current capture.
+                    chosen = reply.get("selected")
+                    if (
+                        reply.keys() != {"op", "token", "selected"}
+                        or not isinstance(chosen, list)
+                        or not chosen
+                        or any(type(i) is not int or not 0 <= i < self.line_count for i in chosen)
+                        or chosen != sorted(set(chosen))
+                    ):
+                        raise ValueError("Invalid selection of notes")
+                    self.pending.set_result(chosen)
+                else:
+                    if reply.keys() != {"op", "token", "department"} or reply["department"] not in DEPARTMENTS:
+                        raise ValueError("Invalid department")
+                    self.pending.set_result(reply["department"])
         except Exception:
             # The client checks this at dispatch too, even if an approved
             # command was already in transit when Qt stopped the request.
@@ -88,6 +101,7 @@ class Review:
         seconds = min(60, int(self.deadline - loop.time()))
         if seconds <= 0:
             raise TimeoutError
+        self.line_count = len(proposal.get("lines", ()))
         self.token = secrets.token_urlsafe(24)
         self.pending = loop.create_future()
         emit("review", token=self.token, seconds=seconds, **proposal)
@@ -250,42 +264,47 @@ async def run(text, apps, review):
             raise ValueError("Request exceeds the selected apps or task limit")
         targets = await bindings(names)
         emit("status", message="Opening private sessions for " + " and ".join(names) + "…")
-        hub = Hub(
-            Config(
-                provider="openai-compatible:triage",
-                base_urls={"openai-compatible": f"{URL}/v1"},
-                decider="local",
-                data_dir="/tmp/brain",
-                app_notes=False,
-            )
+        return await private_session(targets, lambda hub: execute(hub, targets, task, review))
+
+
+async def private_session(targets, operation, *, note_count=0):
+    hub = Hub(
+        Config(
+            provider="openai-compatible:triage",
+            base_urls={"openai-compatible": f"{URL}/v1"},
+            decider="local",
+            data_dir="/tmp/brain",
+            app_notes=False,
         )
-        async with serve(hub.websocket, "127.0.0.1", 0, origins=[None], max_size=8 << 20) as listener:
-            env = dict(
-                os.environ,
-                OFALL_TASK_PORT=str(listener.sockets[0].getsockname()[1]),
-                OFALL_APPS=",".join(names),
-                OFALL_BINDINGS=json.dumps(targets),
-            )
-            client = await asyncio.create_subprocess_exec(
-                "/opt/omarchy_tasks",
-                "--ignored",
-                "--exact",
-                "workspace",
-                "--nocapture",
-                env=env,
-                stdin=asyncio.subprocess.DEVNULL,
-            )
-            try:
-                result = await guarded(execute(hub, targets, task, review), client.wait())
-                COMPLETE.touch()
-                async with asyncio.timeout(8):
-                    if await client.wait() != 0:
-                        raise RuntimeError("Private client verification failed")
-                return result
-            finally:
-                if client.returncode is None:
-                    client.kill()
-                    await client.wait()
+    )
+    async with serve(hub.websocket, "127.0.0.1", 0, origins=[None], max_size=8 << 20) as listener:
+        env = dict(
+            os.environ,
+            OFALL_TASK_PORT=str(listener.sockets[0].getsockname()[1]),
+            OFALL_APPS=",".join(targets),
+            OFALL_NOTE_COUNT=str(note_count),
+            OFALL_BINDINGS=json.dumps(targets),
+        )
+        client = await asyncio.create_subprocess_exec(
+            "/opt/omarchy_notes" if note_count else "/opt/omarchy_tasks",
+            "--ignored",
+            "--exact",
+            "notes" if note_count else "workspace",
+            "--nocapture",
+            env=env,
+            stdin=asyncio.subprocess.DEVNULL,
+        )
+        try:
+            result = await guarded(operation(hub), client.wait())
+            COMPLETE.touch()
+            async with asyncio.timeout(8):
+                if await client.wait() != 0:
+                    raise RuntimeError("Private client verification failed")
+            return result
+        finally:
+            if client.returncode is None:
+                client.kill()
+                await client.wait()
 
 
 def clear_markers():
@@ -294,7 +313,7 @@ def clear_markers():
 
 
 async def main():
-    reader = asyncio.StreamReader(limit=4096)
+    reader = asyncio.StreamReader(limit=12288)
     pipe, _ = await asyncio.get_running_loop().connect_read_pipe(
         lambda: asyncio.StreamReaderProtocol(reader), sys.stdin
     )
@@ -302,6 +321,11 @@ async def main():
         clear_markers()
         async with asyncio.timeout(220) as limit:
             request = await read(reader)
+            review = Review(limit.when())
+            if os.getenv("OFALL_NOTES") == "1":
+                from notes import run_notes
+
+                return await guarded(run_notes(request, review, emit, private_session), review.watch(reader))
             if (
                 request.keys() != {"op", "text", "apps"}
                 or request["op"] != "plan"
@@ -312,7 +336,6 @@ async def main():
                 or len(set(request["apps"])) != len(request["apps"])
             ):
                 raise ValueError("Select the apps needed for your request")
-            review = Review(limit.when())
             return await guarded(run(request["text"], frozenset(request["apps"]), review), review.watch(reader))
     finally:
         pipe.close()

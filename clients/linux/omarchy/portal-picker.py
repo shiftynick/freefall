@@ -36,6 +36,8 @@ stable_id = selection.read_text()
 address = int(window["address"], 16)
 entries = os.environ["XDPH_WINDOW_SHARING_LIST"].split("[HA>]")
 allowed = {("fixture.py", "Identical"), ("ofall-inbox", "Support inbox"), ("ofall-drafts", "Local drafts")}
+if os.getenv("OFALL_NOTES") == "1":
+    allowed = {("chrome-__tmp_brief.html-Default", "Freefall meeting notes")}
 app, title = window["class"], window["title"]
 if (app, title) not in allowed:
     raise SystemExit("Unrecognized lab fixture")

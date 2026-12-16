@@ -13,7 +13,7 @@ low=(nice -n 15 ionice -c 3)
 
 manifest="$lab/model.sha256"
 case "${1:-test}" in
-    prepare-tasks|verify-tasks|score-tasks|planner-test) manifest="$lab/tasks.sha256" ;;
+    prepare-tasks|verify-tasks|score-tasks|planner-test|notes-plan-test) manifest="$lab/tasks.sha256" ;;
 esac
 
 prepare() {
@@ -47,16 +47,19 @@ extra=()
 case "${1:-test}" in
     prepare|prepare-tasks) prepare; exit 0 ;;
     verify|verify-tasks) cd "$model"; exec "${low[@]}" sha256sum -c --strict "$manifest" ;;
-    score-tasks|planner-test)
+    score-tasks|planner-test|notes-plan-test)
         entry=/lab/routing.py
         extra=(--ro-bind "$lab/tasks.sha256" /lab/tasks.sha256 --ro-bind "$lab/routing.py" "$entry")
-        if [[ $1 == planner-test ]]; then
+        if [[ $1 == notes-plan-test ]]; then
+            entry=/lab/notes_plan_test.py
+            extra+=(--ro-bind "$lab/notes_plan.py" /lab/notes_plan.py --ro-bind "$lab/notes_plan_test.py" "$entry")
+        elif [[ $1 == planner-test ]]; then
             entry=/lab/planner_test.py
             extra+=(--ro-bind "$lab/planner.py" /lab/planner.py --ro-bind "$lab/planner_test.py" "$entry")
         fi
         ;;
     test) ;;
-    *) echo "Usage: $0 [prepare|verify|test|prepare-tasks|verify-tasks|score-tasks|planner-test]" >&2; exit 2 ;;
+    *) echo "Usage: $0 [prepare|verify|test|prepare-tasks|verify-tasks|score-tasks|planner-test|notes-plan-test]" >&2; exit 2 ;;
 esac
 
 if [[ ! -x "$cache/brain/bin/python" || ! -d "$model" ]]; then

@@ -34,9 +34,13 @@ wait_for_socket() {
     tail -30 "$log" >&2
     exit 1
 }
-cat >sway.conf <<'SWAY'
+width=800 height=600
+if [[ ${OFALL_NOTES:-} == 1 ]]; then
+    width=1280 height=960
+fi
+cat >sway.conf <<SWAY
 xwayland disable
-output * resolution 800x600
+output * resolution ${width}x${height}
 default_border none
 seat seat0 fallback true
 SWAY
@@ -74,7 +78,7 @@ wait_for_layout() {
     tail -20 hypr.log >&2
     exit 1
 }
-wait_for_layout 'length==1 and .[0].width==800 and .[0].height==600 and .[0].scale>1.33'
+wait_for_layout "length==1 and .[0].width==$width and .[0].height==$height and .[0].scale>1.33"
 [[ -z $(hyprctl configerrors | tr -d '[:space:]') ]]
 echo "Headless Hyprland ready on private Wayland, D-Bus and network namespaces"
 
@@ -145,6 +149,19 @@ echo "Private ScreenCast portal ready"
 export GTK_A11Y=atspi NO_AT_BRIDGE=0
 export FREEFALL_FIXTURE_STATUS=/tmp/target.json FREEFALL_OTHER_STATUS=/tmp/other.json
 sleep .3
+if [[ ${OFALL_NOTES:-} == 1 ]]; then
+    # No profile, browser or document exists until the worker validates a plan.
+    gdbus call --session --dest org.a11y.Bus --object-path /org/a11y/bus \
+        --method org.freedesktop.DBus.Properties.Set org.a11y.Status IsEnabled '<true>' >/dev/null
+    hyprctl plugin load /tmp/activity.so
+    if [[ -n ${OFALL_NOTES_TEST:-} ]]; then
+        QT_QPA_PLATFORM=offscreen python3 /lab/notes_test.py
+    else
+        /opt/brain/bin/python /lab/workspace.py
+    fi
+    stop_portals
+    exit 0
+fi
 if [[ ${OFALL_TASKS:-} == 1 ]]; then
     # Both task targets stay in the background. A third, unrelated app
     # keeps focus. Only the two fixture PIDs below may open a portal share.
